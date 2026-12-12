@@ -43,6 +43,24 @@ public sealed class CatanProbeResult
     /// <summary>现在能不能交易（手里有够比例的同种资源）。</summary>
     [JsonPropertyName("canTradeNow")] public bool CanTradeNow { get; set; }
 
+    /// <summary>
+    /// 是否处于弃牌阶段（掷出 7 且手牌超 7 张）。
+    /// 必须弃到剩一半才能移强盗，不做这步会一直卡住。
+    /// </summary>
+    [JsonPropertyName("mustDiscard")] public bool MustDiscard { get; set; }
+
+    /// <summary>需要弃几张。</summary>
+    [JsonPropertyName("discardNeed")] public int DiscardNeed { get; set; }
+
+    /// <summary>已选几张。</summary>
+    [JsonPropertyName("discardPicked")] public int DiscardPicked { get; set; }
+
+    /// <summary>弃牌提示原文（形如「请选择丢弃的资源卡: 0/9」）。</summary>
+    [JsonPropertyName("discardHint")] public string DiscardHint { get; set; } = string.Empty;
+
+    /// <summary>可点的资源卡（颜色 + 坐标）。</summary>
+    [JsonPropertyName("discardCards")] public List<PageDiscardCard> DiscardCards { get; set; } = new();
+
     [JsonPropertyName("buildings")] public CatanBuildings Buildings { get; set; } = new();
     [JsonPropertyName("placeTargets")] public List<CatanTarget> PlaceTargets { get; set; } = new();
     [JsonPropertyName("ports")] public List<CatanTarget> Ports { get; set; } = new();
@@ -155,7 +173,11 @@ public sealed class CatanProbeResult
             TradableResources = TradableResources,
             CanTradeNow = CanTradeNow,
             LastDice = LastDice,
-            Robber = Robber
+            Robber = Robber,
+            MustDiscard = MustDiscard,
+            DiscardNeed = DiscardNeed,
+            DiscardPicked = DiscardPicked,
+            DiscardHint = DiscardHint
         };
         return s;
     }
@@ -166,4 +188,16 @@ public sealed class CatanBuildings
     [JsonPropertyName("villages")] public List<CatanBuilding> Villages { get; set; } = new();
     [JsonPropertyName("cities")] public List<CatanBuilding> Cities { get; set; } = new();
     [JsonPropertyName("roads")] public List<CatanBuilding> Roads { get; set; } = new();
+}
+
+/// <summary>弃牌阶段可点的一张资源卡。</summary>
+public sealed class PageDiscardCard
+{
+    [JsonPropertyName("index")] public int Index { get; set; }
+
+    /// <summary>资源种类：0木 1砖 2羊 3麦 4矿，-1 表示没认出来。</summary>
+    [JsonPropertyName("res")] public int Res { get; set; } = -1;
+
+    [JsonPropertyName("x")] public double X { get; set; }
+    [JsonPropertyName("y")] public double Y { get; set; }
 }

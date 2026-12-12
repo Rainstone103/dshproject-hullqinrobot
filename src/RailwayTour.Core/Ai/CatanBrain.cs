@@ -20,6 +20,24 @@ public static class CatanBrain
     {
         if (snap.Phase == "Home") return null;
 
+        // ---------- 弃牌（优先级最高）----------
+        // 掷出 7 且手牌超 7 张时必须弃掉一半才能移强盗。
+        // 这一步不做完页面什么都不让点，之前完全没实现，
+        // AI 就卡在「移动强盗」上死循环。
+        if (snap.MustDiscard)
+        {
+            var plan = PickDiscard(snap);
+            if (plan != null)
+            {
+                return new CatanAction
+                {
+                    Op = CatanOp.DiscardResource,
+                    DiscardCounts = plan,
+                    Reasoning = $"本地算法：弃牌，丢最富余的资源（共 {plan.Sum()} 张）"
+                };
+            }
+        }
+
         // ---------- 开局放村庄 ----------
         if (snap.Phase == "SetupHouse")
         {
@@ -62,8 +80,10 @@ public static class CatanBrain
 
         var res = snap.Resources;
 
-        // 2) 城市最划算（产出翻倍），资源够就修
-        if (snap.CanBuildCity && res.CanAfford(CatanResourceExtensions.CostOf(CatanOp.BuyCity)))
+        // 2) 城市最划算（相邻 3 格资源双倍，只对该城市生效），资源够就修。
+        //    注意城市是村庄升级来的：没有自己的村庄就建不出来（CanPlaceMoreCities 已判）。
+        if (snap.CanBuildCity && snap.CanPlaceMoreCities
+            && res.CanAfford(CatanResourceExtensions.CostOf(CatanOp.BuyCity)))
         {
             var idx = PickTarget(snap, recentFailures, preferEdge: false);
             if (idx != null)
@@ -72,13 +92,14 @@ public static class CatanBrain
                 {
                     Op = CatanOp.BuyCity,
                     TargetIndex = idx,
-                    Reasoning = $"本地算法：升级城市（麦2矿3），产出翻倍"
+                    Reasoning = $"本地算法：升级城市（麦2矿3），周围3格产出翻倍，+1 分"
                 };
             }
         }
 
-        // 3) 修村庄
-        if (snap.CanBuildHouse && res.CanAfford(CatanResourceExtensions.CostOf(CatanOp.BuyHouse)))
+        // 3) 修村庄（每人上限 5 个，名额用完按钮会置灰，别再点）
+        if (snap.CanBuildHouse && snap.CanPlaceMoreVillages
+            && res.CanAfford(CatanResourceExtensions.CostOf(CatanOp.BuyHouse)))
         {
             var idx = PickTarget(snap, recentFailures, preferEdge: false);
             if (idx != null)
@@ -92,8 +113,9 @@ public static class CatanBrain
             }
         }
 
-        // 4) 修道路（村庄建不了时扩张）
-        if (snap.CanBuildRoad && res.CanAfford(CatanResourceExtensions.CostOf(CatanOp.BuyRoad)))
+        // 4) 修道路（每人上限 15 条）
+        if (snap.CanBuildRoad && snap.CanPlaceMoreRoads
+            && res.CanAfford(CatanResourceExtensions.CostOf(CatanOp.BuyRoad)))
         {
             var idx = PickTarget(snap, recentFailures, preferEdge: true);
             if (idx != null)
@@ -189,6 +211,58 @@ public static class CatanBrain
     /// 但探测脚本没把地块数字暴露出来，所以这里用「优先视口内 + 跳过失败项」
     /// 的策略，至少保证不会死循环、不会一直选同一个点、也不会选到屏幕外。
     /// </summary>
+    /// <summary>
+    /// 决定弃掉哪些资源（AI 自己选，不是无脑丢前几张）。
+    ///
+    /// 原则：丢「最不缺的」——
+    ///   1. 数量越多的越舍得多丢（丢完还剩不少，不影响后续建造）
+    ///   2. 建造刚需是 木+砖（路）、木+砖+羊+麦（村）、麦+矿（城），
+    ///      所以单张的稀缺资源尽量保住
+    ///   3. 必须正好丢够 <see cref="CatanSnapshot.DiscardNeed"/> 张
+    /// </summary>
+    private static int[]? PickDiscard(CatanSnapshot snap)
+    {
+        var need = snap.DiscardNeed;
+        if (need <= 0) return null;
+
+        // 各资源当前张数（下标 0木 1砖 2羊 3麦 4矿）
+        var have = new[]
+        {
+            snap.Resources.Lumber,
+            snap.Resources.Brick,
+            snap.Resources.Wool,
+            snap.Resources.Grain,
+            snap.Resources.Ore
+        };
+
+        var total = have.Sum();
+        if (total < need) need = total;
+        if (need <= 0) return null;
+
+        var take = new int[5];
+
+        // 按「持有量从多到少」轮流丢，模拟「丢最不缺的」
+        for (var round = 0; round < need; round++)
+        {
+            var best = -1;
+            var bestLeft = -1;
+            for (var i = 0; i < 5; i++)
+            {
+                var left = have[i] - take[i];
+                if (left <= 0) continue;
+                if (left > bestLeft)
+                {
+                    bestLeft = left;
+                    best = i;
+                }
+            }
+            if (best < 0) break;
+            take[best]++;
+        }
+
+        return take.Sum() > 0 ? take : null;
+    }
+
     private static int? PickTarget(
         CatanSnapshot snap,
         IReadOnlyCollection<int>? skip,

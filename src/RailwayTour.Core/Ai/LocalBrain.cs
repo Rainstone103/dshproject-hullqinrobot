@@ -69,20 +69,32 @@ public static class LocalBrain
 
         var handTotal = snap.Hand.Sum(h => h.Count);
 
-        // 2) 手牌偏少先补牌
-        if (handTotal < 6)
-        {
-            if (actions.Contains("TakeFaceUp"))
-            {
-                var color = PickMostNeededColor(snap);
-                if (color != null) return FaceUp(color.Value, $"手牌只有 {handTotal} 张，拿最缺的{color.Value.ToChinese()}色");
-            }
+        // 2) 明牌里有「能立刻推进计划」的颜色 → 抽明卡（确定性最高）
+        //    判据：拿这张后，手上该色就够修某条候选路了
+        var best = PickMostNeededColor(snap);
+        var takesMeSomewhere = best is { } bc && GetsCloserToARoute(snap, bc);
 
-            if (actions.Contains("TakeBlind"))
-                return Blind($"手牌只有 {handTotal} 张，盲摸一张");
+        if (actions.Contains("TakeFaceUp") && best != null)
+        {
+            if (takesMeSomewhere)
+                return FaceUp(best.Value, $"拿{best.Value.ToChinese()}就能修路，抽明卡");
+
+            // 手牌偏少时也优先明卡：看得见的总比赌好
+            if (handTotal < 6)
+                return FaceUp(best.Value, $"手牌只有 {handTotal} 张，拿最缺的{best.Value.ToChinese()}色");
         }
 
-        // 3) 没路可修就抽车票找目标
+        // 3) 明牌帮不上忙 → 赌暗卡
+        //    这是有意识的赌：牌堆里任何颜色都可能来，用来补「明牌没有的颜色」。
+        if (actions.Contains("TakeBlind"))
+        {
+            var why = handTotal < 6
+                ? $"手牌只有 {handTotal} 张，明牌帮不上，赌暗卡"
+                : "明牌都不在计划里，赌暗卡补颜色";
+            return Blind(why);
+        }
+
+        // 4) 没路可修、牌也不想拿 → 抽车票找目标
         if (actions.Contains("DrawTickets") && snap.MyTickets.Count < 6)
             return new GameAction
             {
@@ -90,10 +102,10 @@ public static class LocalBrain
                 Reasoning = "本地算法：手头车票不多，抽三张找长途目标"
             };
 
-        // 4) 兜底补牌
+        // 5) 兜底补牌
         if (actions.Contains("TakeFaceUp"))
         {
-            var color = PickMostNeededColor(snap) ?? snap.Market.FirstOrDefault();
+            var color = best ?? snap.Market.FirstOrDefault();
             if (color != TrainColor.Unknown)
                 return FaceUp(color, "没有可修路线，先补牌");
         }
@@ -102,6 +114,20 @@ public static class LocalBrain
             return Blind("盲摸一张过渡");
 
         return null;
+    }
+
+    /// <summary>
+    /// 拿这张牌之后，手上该颜色是否就能凑够某条候选路的节数（或差一张）。
+    /// 用来判断「抽明卡」是否真的推进计划，而不是随便拿。
+    /// </summary>
+    private static bool GetsCloserToARoute(GameSnapshot snap, TrainColor color)
+    {
+        var have = snap.Hand.FirstOrDefault(h => h.Color == color)?.Count ?? 0;
+        var after = have + 1;
+
+        return snap.Routes
+            .Where(r => !snap.OccupiedRouteIds.Contains(r.Id) && r.Color == color)
+            .Any(r => after >= r.Length || after == r.Length - 1);
     }
 
     private static GameAction FaceUp(TrainColor color, string why) => new()
@@ -197,6 +223,15 @@ public static class LocalBrain
     }
 
     /// <summary>找手牌里最缺的颜色（明牌区有就优先拿）。</summary>
+    /// <summary>
+    /// 挑最该拿的明牌颜色。
+    ///
+    /// 原则（用户要求「懂得规划与分配车卡，知道抽明卡，赌暗卡」）：
+    ///   1. 火车头万能，明牌有就拿
+    ///   2. 优先拿「修得起的路需要的颜色」——手上某色已经够修一条路，再多拿一张就能修更长的
+    ///   3. 其次拿「离能修最近的颜色」：手牌里该色张数接近某条候选路节数的
+    ///   4. 都差不多就拿手上最少的（补短板）
+    /// </summary>
     private static TrainColor? PickMostNeededColor(GameSnapshot snap)
     {
         var available = snap.Market
@@ -211,10 +246,40 @@ public static class LocalBrain
         // 火车头最值钱，明牌有就拿
         if (available.Contains(TrainColor.Locomotive)) return TrainColor.Locomotive;
 
-        return available
-            .OrderBy(c => hand.TryGetValue(c, out var n) ? n : 0)
-            .ThenBy(_ => Random.Shared.Next())
-            .First();
+        // 候选路需要哪些颜色（含节数）
+        var needs = snap.Routes
+            .Where(r => !snap.OccupiedRouteIds.Contains(r.Id) && r.Color != TrainColor.Unknown && r.Color != TrainColor.Locomotive)
+            .GroupBy(r => r.Color)
+            .ToDictionary(g => g.Key, g => g.Select(r => r.Length).ToList());
+
+        int Have(TrainColor c) => hand.TryGetValue(c, out var n) ? n : 0;
+
+        // 打分：分数越高越该拿
+        var scored = available.Select(c =>
+        {
+            var have = Have(c);
+            var score = 0.0;
+
+            if (needs.TryGetValue(c, out var lengths))
+            {
+                // 已经能修的路：再拿一张就能修更长 → 很值
+                if (lengths.Any(len => have >= len)) score += 50;
+
+                // 离某条路还差 1 张 → 快成了，值
+                if (lengths.Any(len => have == len - 1)) score += 40;
+                else if (lengths.Any(len => have == len - 2)) score += 20;
+            }
+
+            // 手上太少就补短板（但优先级低于「快能修」）
+            score += Math.Max(0, 4 - have);
+
+            return (Color: c, Score: score);
+        })
+        .OrderByDescending(x => x.Score)
+        .ThenByDescending(x => Have(x.Color))
+        .ToList();
+
+        return scored.Count > 0 ? scored[0].Color : null;
     }
 
     /// <summary>选票阶段：保留分数最高的两张。</summary>

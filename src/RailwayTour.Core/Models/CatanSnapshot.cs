@@ -66,9 +66,62 @@ public sealed class CatanSnapshot
     public int LastDice { get; set; }
     public int Robber { get; set; } = -1;
 
+    /// <summary>
+    /// 是否处于弃牌阶段（掷出 7 且手牌超 7 张）。
+    /// 必须弃掉一半（向下取整）才能移强盗，不做这步会一直卡住。
+    /// </summary>
+    public bool MustDiscard { get; set; }
+
+    /// <summary>需要弃几张（游戏算好的，取手牌数的一半向下取整）。</summary>
+    public int DiscardNeed { get; set; }
+
+    /// <summary>已选几张。</summary>
+    public int DiscardPicked { get; set; }
+
+    /// <summary>弃牌提示原文。</summary>
+    public string DiscardHint { get; set; } = string.Empty;
+
     [JsonIgnore] public int ResourceTotal => Resources.Total;
     [JsonIgnore] public int DevTotal => DevCards.Total;
-    [JsonIgnore] public int VictoryPoints => Villages.Count + Cities.Count * 2 + DevCards.Vp;
+
+    /// <summary>我的村庄数（不含对手的）。</summary>
+    [JsonIgnore] public int MyVillages => Villages.Count(v => v.IsMine);
+
+    /// <summary>我的城市数。</summary>
+    [JsonIgnore] public int MyCities => Cities.Count(c => c.IsMine);
+
+    /// <summary>我的道路数。</summary>
+    [JsonIgnore] public int MyRoads => Roads.Count(r => r.IsMine);
+
+    /// <summary>
+    /// 我的胜利点数。
+    ///
+    /// 只算自己的建筑：以前把对手的村庄城市也算进来，
+    /// AI 会误判自己已经赢了。
+    /// 注意：最长道路/最大骑士团这类奖励分页面会单独显示，
+    /// 这里只算建筑 + 发展卡的可见分。
+    /// </summary>
+    [JsonIgnore] public int VictoryPoints => MyVillages + MyCities * 2 + DevCards.Vp;
+
+    /// <summary>还能不能建村庄（名额没用完）。</summary>
+    [JsonIgnore] public bool CanPlaceMoreVillages => MyVillages < CatanRules.MaxVillages;
+
+    /// <summary>
+    /// 还能不能建城市。
+    ///
+    /// 城市是**由村庄升级**来的：升级时村庄名额退回、城市名额 -1，
+    /// 所以判断条件不是「城市数 &lt; 4」，而是
+    /// 「城市名额没用完 且 至少有一个自己的村庄可升级」。
+    /// 只看城市数会漏判：手上没村庄时点了也建不出来。
+    /// </summary>
+    [JsonIgnore] public bool CanPlaceMoreCities =>
+        MyCities < CatanRules.MaxCities && MyVillages > 0;
+
+    /// <summary>还能不能修路。</summary>
+    [JsonIgnore] public bool CanPlaceMoreRoads => MyRoads < CatanRules.MaxRoads;
+
+    /// <summary>按当前人数算获胜分。</summary>
+    [JsonIgnore] public int WinPoints => CatanRules.WinPoints(Math.Max(2, Seats.Count(s => s.Occupied)));
 }
 
 public sealed class CatanSeat
@@ -90,7 +143,44 @@ public sealed class CatanBuilding
     public int X { get; set; }
     public int Y { get; set; }
 
+    /// <summary>拥有者编号（0 起）。-1 表示没认出来。</summary>
+    public int Owner { get; set; } = -1;
+
+    /// <summary>
+    /// 是不是我的建筑。
+    /// 以前快照不区分归属，VictoryPoints 把对手的建筑也算进自己得分，
+    /// 导致 AI 以为自己快赢了（或已经赢了）而乱打。
+    /// </summary>
+    public bool IsMine { get; set; }
+
     public override string ToString() => $"{Id}({X},{Y})";
+}
+
+/// <summary>
+/// 卡坦岛规则常量。
+///
+/// 每人建造名额有限（用完了按钮会置灰）。不检查上限的话，
+/// AI 会在名额用完后反复尝试建造，点不动就无限重试。
+/// </summary>
+public static class CatanRules
+{
+    /// <summary>每人最多 5 个村庄（升级成城市后名额会退回）。</summary>
+    public const int MaxVillages = 5;
+
+    /// <summary>每人最多 4 个城市。</summary>
+    public const int MaxCities = 4;
+
+    /// <summary>每人最多 15 条路。</summary>
+    public const int MaxRoads = 15;
+
+    /// <summary>两人局多少分获胜。</summary>
+    public const int WinPoints2P = 15;
+
+    /// <summary>3～4 人局多少分获胜。</summary>
+    public const int WinPointsStandard = 10;
+
+    /// <summary>按人数取获胜分。</summary>
+    public static int WinPoints(int playerCount) => playerCount <= 2 ? WinPoints2P : WinPointsStandard;
 }
 
 public sealed class CatanTarget
@@ -189,6 +279,12 @@ public sealed class CatanAction
     /// <summary>AI 的思考文本（回放用）。</summary>
     public string? Reasoning { get; set; }
 
+    /// <summary>
+    /// 弃牌时每种资源丢几张（下标 0木 1砖 2羊 3麦 4矿）。
+    /// 由 AI 自己决定丢哪些，而不是无脑丢前几张。
+    /// </summary>
+    public int[]? DiscardCounts { get; set; }
+
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -209,6 +305,7 @@ public sealed class CatanAction
         CatanOp.PutHouse => $"放村庄 #{TargetIndex}",
         CatanOp.PutRoad => $"放道路 #{TargetIndex}",
         CatanOp.Trade => "交易",
+        CatanOp.DiscardResource => $"弃牌 [{string.Join(",", DiscardCounts ?? Array.Empty<int>())}]",
         _ => Op.ToChinese()
     };
 

@@ -41,6 +41,15 @@ public sealed class GameBot : IGameBot
     /// 记下来避免本地算法反复选同一条（会死循环）。
     /// </summary>
     private readonly HashSet<int> _failedRoutes = new();
+
+    /// <summary>
+    /// 付款时要保底留下的颜色（颜色 → 想留的张数）。
+    ///
+    /// 「推荐支付」只保证合法不保证划算：用户要攒 6 张蓝修长路，
+    /// 它可能吃掉 2 张蓝。这里记录「别动哪些颜色」，
+    /// 由 PaymentPlanner 在合法前提下优先花富余颜色。
+    /// </summary>
+    private readonly Dictionary<TrainColor, int> _paymentReserve = new();
     private readonly List<ChatTurn> _history = new();
 
     private int _stepIndex;
@@ -196,7 +205,7 @@ public sealed class GameBot : IGameBot
     /// 每一步之间都要等页面重新渲染，否则 aria-pressed 不会更新，
     /// 连点会把选中态甩到随机一条路线上（之前就踩过这个坑）。
     /// </summary>
-    private async Task<bool> ClaimRouteAsync(int wantId, string? useColor, CancellationToken ct)
+    private async Task<bool> ClaimRouteAsync(int wantId, string? useColor, GameAction? action, CancellationToken ct)
     {
         const int StepDelay = 130;
 
@@ -263,7 +272,7 @@ public sealed class GameBot : IGameBot
         }
 
         // 3) 确认修建
-        var result = await _exec(ActionScripts.ClaimCurrent(useColor), ct);
+        var result = await _exec(ActionScripts.ClaimCurrent(useColor, PayPlanJson(action)), ct);
         var ok = IsOk(result);
         await _log($"  [{Options.Nickname}] 修路 #{cur}: {ResultText(result)}");
 
@@ -271,9 +280,81 @@ public sealed class GameBot : IGameBot
         {
             // 页面刚轮到我时修建按钮可能还没渲染，稍等重试一次
             await Task.Delay(Math.Max(400, Options.ActionDelayMs / 2), ct);
-            result = await _exec(ActionScripts.ClaimCurrent(useColor), ct);
+            result = await _exec(ActionScripts.ClaimCurrent(useColor, PayPlanJson(action)), ct);
             ok = IsOk(result);
             if (ok) await _log($"  [{Options.Nickname}] 修路重试成功: {ResultText(result)}");
+        }
+
+        if (!ok)
+        {
+            // 还有另一种修路界面：选中路线后出现「颜色格 + 推荐支付 + 确认修建」，
+            // 没有「XX N 修建」按钮（英国版「任意同色」等）。
+            //
+            // 这里不用「推荐支付」——它只保证合法，不保证划算：
+            // 你要攒 6 张蓝修长路，它可能吃掉 2 张蓝。
+            // 改成自己算方案（优先花富余颜色、避开要留的），按方案填格子。
+            await Task.Delay(250, ct);
+
+            var payProbe = await ProbeAsync(ct);
+            if (payProbe?.HasPaymentPanel == true)
+            {
+                var length = payProbe.Routes.FirstOrDefault(r => r.Id == cur)?.Length ?? 0;
+                var hand = payProbe.ToSnapshot().Hand
+                    .Where(h => h.Count > 0)
+                    .ToDictionary(h => h.Color, h => h.Count);
+
+                // 优先用 AI 自己定的付款组合：它知道自己在攒什么颜色修长路。
+                // 只有它没给、或给的组合不合法（张数不对/牌不够）时，
+                // 才退回启发式（优先花富余颜色）。
+                PaymentPlanner.Plan? plan = null;
+                if (action.PayPlan is { Count: > 0 } wanted)
+                {
+                    if (wanted.Values.Sum() == length && IsPayPlanFeasible(wanted, hand))
+                    {
+                        plan = new PaymentPlanner.Plan(
+                            new Dictionary<TrainColor, int>(wanted),
+                            string.IsNullOrWhiteSpace(action.PayReason) ? "AI 自选组合" : action.PayReason!);
+                    }
+                    else
+                    {
+                        await _log($"  [{Options.Nickname}] AI 给的付款组合不可行" +
+                                   $"（{string.Join("+", wanted.Select(kv => $"{kv.Key.ToChinese()}{kv.Value}"))}，" +
+                                   $"需要 {length} 张），改用自动分配");
+                    }
+                }
+
+                plan ??= PaymentPlanner.Choose(
+                    hand, length, requiredColor: null, reserve: _paymentReserve);
+
+                if (plan != null)
+                {
+                    var planJson = System.Text.Json.JsonSerializer.Serialize(
+                        plan.Use.ToDictionary(kv => kv.Key.ToChinese(), kv => kv.Value));
+
+                    var pay = await _exec(ActionScripts.PayWithPlan(planJson), ct);
+                    if (IsOk(pay))
+                    {
+                        ok = true;
+                        await _log($"  [{Options.Nickname}] 修路 #{cur} 付款 {plan.Describe()}" +
+                                   $"（{plan.Reason}）: {ResultText(pay)}");
+                    }
+                    else
+                    {
+                        await _log($"  [{Options.Nickname}] 按计划付款失败: {ResultText(pay)}，退回推荐支付");
+                    }
+                }
+
+                if (!ok)
+                {
+                    // 自己算的方案没成功（页面结构没猜对等），退回游戏推荐
+                    var pay = await _exec(ActionScripts.ConfirmPayment(), ct);
+                    if (IsOk(pay))
+                    {
+                        ok = true;
+                        await _log($"  [{Options.Nickname}] 修路 #{cur}（推荐支付）: {ResultText(pay)}");
+                    }
+                }
+            }
         }
 
         if (ok)
@@ -290,6 +371,71 @@ public sealed class GameBot : IGameBot
         }
 
         return ok;
+    }
+
+    /// <summary>
+    /// 算出「哪些颜色的车卡要留着，别在付款时花掉」。
+    ///
+    /// 规则（保守但有效）：
+    ///   - 手上超过 4 张的颜色，留 4 张（够修一条长路的量），多的可以花
+    ///   - 少于等于 4 张的颜色不设保底：本来就不够修长路，留着也没用，
+    ///     不如花掉换分数
+    ///   - 火车头永远留（万能牌，关键时刻才用）
+    ///
+    /// 注意这是启发式，不是最优解：真正的长路规划要看车票和地图。
+    /// 但比起「让推荐支付随便花」，这样已经能保住攒的颜色。
+    /// </summary>
+    private void RefreshPaymentReserve(PageProbe probe, int routeId)
+    {
+        _paymentReserve.Clear();
+
+        var snap = probe.ToSnapshot();
+        foreach (var card in snap.Hand)
+        {
+            if (card.Color == TrainColor.Unknown || card.Count <= 0) continue;
+
+            if (card.Color == TrainColor.Locomotive)
+            {
+                // 火车头尽量不动，除非多到用不完
+                if (card.Count > 2) _paymentReserve[TrainColor.Locomotive] = card.Count - 1;
+                else _paymentReserve[TrainColor.Locomotive] = card.Count;
+                continue;
+            }
+
+            // 攒到 4 张以上的颜色，留够 4 张（一条 4 节长路的量）
+            if (card.Count > 4) _paymentReserve[card.Color] = 4;
+        }
+    }
+
+    /// <summary>
+    /// 把 AI 给的付款组合转成 JS 能直接用的 JSON（颜色名用中文，和按钮文案一致）。
+    /// 没给就返回 null，脚本会退回启发式。
+    /// </summary>
+    private static string? PayPlanJson(GameAction? action)
+    {
+        if (action?.PayPlan is not { Count: > 0 } plan) return null;
+        var map = plan
+            .Where(kv => kv.Value > 0)
+            .ToDictionary(kv => kv.Key.ToChinese(), kv => kv.Value);
+        return map.Count == 0
+            ? null
+            : System.Text.Json.JsonSerializer.Serialize(map);
+    }
+
+    /// <summary>
+    /// 检查 AI 给的付款组合是否真的付得起（每种颜色不超过手牌张数）。
+    /// 模型偶尔会编出「蓝 5 张」但手里只有 2 张，必须先验一遍再执行。
+    /// </summary>
+    private static bool IsPayPlanFeasible(
+        IReadOnlyDictionary<TrainColor, int> plan,
+        IReadOnlyDictionary<TrainColor, int> hand)
+    {
+        foreach (var kv in plan)
+        {
+            if (kv.Value <= 0) return false;
+            if (!hand.TryGetValue(kv.Key, out var have) || have < kv.Value) return false;
+        }
+        return plan.Values.Sum() > 0;
     }
 
     private async Task<PageProbe?> ProbeAsync(CancellationToken ct)
@@ -463,12 +609,16 @@ public sealed class GameBot : IGameBot
                 var useColor = action.UseColor?.ToChinese();
                 if (string.IsNullOrEmpty(useColor) && action.Color != null) useColor = action.Color.Value.ToChinese();
 
+                // 修路前先定「哪些颜色要留着修长路」。
+                // 不然付款面板会把攒着的颜色花掉，长路计划就废了。
+                RefreshPaymentReserve(probe, routeId);
+
                 // 修路必须分步走，每步之间要让 React 重新渲染：
                 //   1) 点「下一条可修」唤出选中态
                 //   2) 反复点上/下一条可修，直到 aria-pressed 落在目标路线
                 //   3) 点「XX 修建」确认
                 // 页面不响应「点地图路线」选中（脚本 click 和真实鼠标点击都试过，aria-pressed 不变）。
-                if (await ClaimRouteAsync(routeId, useColor, ct)) return true;
+                if (await ClaimRouteAsync(routeId, useColor, action, ct)) return true;
 
                 await _log($"  [{Options.Nickname}] 修路未成功，本轮改抽牌");
                 script = ActionScripts.TakeBlind();

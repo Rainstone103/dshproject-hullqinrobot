@@ -13,15 +13,21 @@ public static class CatanPromptBuilder
         - 资源有 5 种：🌲木头、🧱砖、🐑羊毛、🌾麦、🪨矿。
         - 建造消耗：
           · 修村庄 = 木1 + 砖1 + 羊1 + 麦1 → 1 分，产出 1 份资源
-          · 修城市 = 麦2 + 矿3 → 2 分，产出翻倍（把已有村庄升级）
+          · 修城市 = 麦2 + 矿3 → 2 分，把已有村庄升级，周围 3 格资源产出**翻倍**
+            （只对该城市自己生效，不会让别人受益）
           · 修道路 = 木1 + 砖1 → 扩张用
-          · 买发展卡 = 羊1 + 麦1 + 矿1 → 随机发展卡
-        - 骰子出 7 会触发强盗：所有人手牌 > 7 要弃一半，然后移动强盗。
+          · 买发展卡 = 羊1 + 麦1 + 矿1 → 随机发展卡（可能是分数卡或骑士）
+        - 建造名额有限（每人）：村庄最多 5 个、城市最多 4 个、道路最多 15 条。
+          名额用完就再也建不了，别浪费回合去点。
+          注意：城市是由村庄**升级**来的，升级时村庄名额会退回（村庄 -1、城市 +1），
+          所以没有自己的村庄时建不了城市。
+        - 骰子出 7 会触发强盗：所有人手牌 > 7 要弃掉一半，然后移动强盗。
         - 分数来源：村庄 1 分、城市 2 分、分数卡 1 分、最长道路 +2、最大军队 +2。
-        - 先到 10 分获胜。
+        - **2 人局先到 15 分获胜**；3～4 人局先到 10 分获胜。
 
         策略建议：
-        - 优先把村庄升级成城市（产出翻倍，最划算）。
+        - 优先把村庄升级成城市（周围 3 格产出翻倍，最划算）。
+        - 盯着获胜分：快到时优先拿分（建城/建村/买分数卡），别乱铺路。
         - 资源不够时掷骰子，不要浪费回合。
         - 手牌快满（>7）时优先花掉，避免被强盗抢。
         - 什么都建不了就结束回合。
@@ -41,7 +47,10 @@ public static class CatanPromptBuilder
         sb.AppendLine($"【阶段】{PhaseText(snap.Phase)}");
         sb.AppendLine($"【是否我的回合】{(snap.IsMyTurn ? "是" : "否")}");
         sb.AppendLine($"【我是】玩家{snap.MySeat}{(snap.IsOwner ? "（房主）" : "")}");
-        sb.AppendLine($"【当前分数】{snap.VictoryPoints} 分（村庄{snap.Villages.Count} 城市{snap.Cities.Count} 分数卡{snap.DevCards.Vp}）");
+        sb.AppendLine($"【当前分数】{snap.VictoryPoints} / {snap.WinPoints} 分（我的村庄{snap.MyVillages} 城市{snap.MyCities} 分数卡{snap.DevCards.Vp}）");
+        sb.AppendLine($"【建造名额】村庄 {snap.MyVillages}/{CatanRules.MaxVillages} · " +
+                      $"城市 {snap.MyCities}/{CatanRules.MaxCities} · 道路 {snap.MyRoads}/{CatanRules.MaxRoads}" +
+                      (snap.VictoryPoints >= snap.WinPoints ? "  ← 已达到获胜分！" : ""));
         if (!string.IsNullOrWhiteSpace(snap.StatusText))
             sb.AppendLine($"【页面提示】{snap.StatusText}");
         sb.AppendLine();
@@ -117,7 +126,21 @@ public static class CatanPromptBuilder
             : afford ? "✅ 可建"
             : $"❌ 资源不足（{missing}）";
 
-        sb.AppendLine($"  {name}（{costText}）：{status}");
+        // 名额用完时明确说出来，否则模型会一直尝试点一个置灰的按钮
+        var quota = op switch
+        {
+            CatanOp.BuyHouse when !snap.CanPlaceMoreVillages =>
+                $"  ← 村庄名额已满（{CatanRules.MaxVillages} 个）",
+            CatanOp.BuyCity when snap.MyCities >= CatanRules.MaxCities =>
+                $"  ← 城市名额已满（{CatanRules.MaxCities} 个）",
+            CatanOp.BuyCity when snap.MyVillages == 0 =>
+                "  ← 没有自己的村庄可升级",
+            CatanOp.BuyRoad when !snap.CanPlaceMoreRoads =>
+                $"  ← 道路名额已满（{CatanRules.MaxRoads} 条）",
+            _ => string.Empty
+        };
+
+        sb.AppendLine($"  {name}（{costText}）：{status}{quota}");
     }
 
     private static string PhaseText(string phase) => phase switch

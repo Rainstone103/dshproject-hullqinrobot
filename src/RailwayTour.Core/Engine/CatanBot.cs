@@ -495,6 +495,18 @@ public sealed class CatanBot : IGameBot
             case CatanOp.Trade:
                 ok = await ExecOkAsync(CatanScripts.OpenTrade(), ct);
                 break;
+
+            case CatanOp.DiscardResource:
+            {
+                // 弃牌：按 AI 算好的张数点资源卡再确认。
+                // 之前没有这个分支，掷出 7 就卡死在「移动强盗」上。
+                var counts = action.DiscardCounts ?? new int[5];
+                var res = await _exec(CatanScripts.DiscardResources(counts), ct);
+                ok = IsOk(res);
+                await _log($"[{_options.Nickname}] 弃牌 [{string.Join(",", counts)}]: {ResultText(res)}");
+                if (ok) await Task.Delay(600, ct);
+                break;
+            }
         }
 
         if (ok)

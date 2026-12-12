@@ -328,22 +328,74 @@ public static class ActionScripts
         return JSON.stringify({ok:true, msg:'已点 ' + label});
         """);
 
-    /// <summary>修建当前选中的路线（可选指定支付颜色）。</summary>
-    public static string ClaimCurrent(string? useColorCn) => Wrap($$"""
+    /// <summary>
+    /// 修建当前选中的路线。
+    ///
+    /// <paramref name="useColorCn"/> 非空时用它指定的颜色。
+    /// 为空时不再盲取第一个按钮，而是按「富余度」挑：
+    /// 手上的该颜色越多越舍得花，火车头最珍贵放最后。
+    /// 这样普通路线也会自动避开你攒着修长路的颜色。
+    /// </summary>
+    public static string ClaimCurrent(string? useColorCn, string? payPlanJson = null) => Wrap($$"""
         var wantColor = {{Js(useColorCn ?? string.Empty)}};
+        var payPlan = {{(string.IsNullOrWhiteSpace(payPlanJson) ? "null" : payPlanJson)}};
         var claimBtns = btns().filter(function(b){
             return !dis(b) && /修建|铺路/.test(norm(b.innerText));
         });
         if(!claimBtns.length)
             return done(false,'当前没有可用的修建按钮（可能不是你的回合或车卡不足）');
 
+
+        // AI 自己指定的付款组合：直接找文案对得上的按钮
+        if(payPlan){
+            var wantParts = [];
+            for(var pk in payPlan){
+                if(payPlan[pk] > 0) wantParts.push(pk + ' ' + payPlan[pk]);
+            }
+            for(var pi=0; pi<claimBtns.length; pi++){
+                var ptxt = norm(claimBtns[pi].innerText);
+                var allMatch = wantParts.every(function(w){ return ptxt.indexOf(w) >= 0; });
+                if(allMatch){
+                    realClick(claimBtns[pi]);
+                    return done(true, '按 AI 计划修建：' + ptxt);
+                }
+            }
+            // 没有完全匹配的按钮，继续走下面的启发式
+        }
         var target = null;
         if(wantColor){
             for(var i=0;i<claimBtns.length;i++){
                 if(norm(claimBtns[i].innerText).indexOf(wantColor)>=0){ target = claimBtns[i]; break; }
             }
         }
-        if(!target) target = claimBtns[0];
+
+        // 没指定颜色（或指定的没找到）：按手牌富余度挑最划算的一个。
+        // 按钮文案形如「紫 2 修建」「火车头 1 紫 1 修建」。
+        if(!target){
+            var hand = {};
+            [].slice.call(document.querySelectorAll('.tlhy-train-hand,.tlhyoz-hand-pile')).forEach(function(e){
+                var m = norm(e.innerText).match(/^(火车头|紫|白|蓝|黄|橙|黑|红|绿)\s*(\d+)$/);
+                if(m) hand[m[1]] = parseInt(m[2], 10);
+            });
+
+            var best = null, bestScore = -1;
+            for(var j=0;j<claimBtns.length;j++){
+                var txt = norm(claimBtns[j].innerText);
+                var score = 0;
+                var parts = txt.match(/(火车头|紫|白|蓝|黄|橙|黑|红|绿)\s*(\d+)/g) || [];
+                for(var k=0;k<parts.length;k++){
+                    var pm = parts[k].match(/(火车头|紫|白|蓝|黄|橙|黑|红|绿)\s*(\d+)/);
+                    if(!pm) continue;
+                    var color = pm[1], need = parseInt(pm[2], 10);
+                    var have = hand[color] || 0;
+                    // 富余 = 持有 - 需要；火车头大幅降权（万能牌要留）
+                    score += (have - need) * (color === '火车头' ? 0.1 : 1);
+                }
+                if(score > bestScore){ bestScore = score; best = claimBtns[j]; }
+            }
+            target = best || claimBtns[0];
+        }
+
         var label = norm(target.innerText);
         realClick(target);
         return done(true, '已点修建：' + label);
@@ -438,6 +490,94 @@ public static class ActionScripts
 
         var note = sel === wantId ? '' : ('（目标 ' + wantId + ' 没导航到，改修当前选中的 ' + sel + '）');
         return done(true, '已修建路线 ' + sel + '：' + label + note);
+        """);
+
+    /// <summary>
+    /// 按指定方案填付款面板，再确认修建。
+    ///
+    /// 「推荐支付」只保证合法，不保证划算——它可能吃掉你攒着修长路的颜色
+    /// （例如要攒 6 张蓝，它却分了 2 张蓝）。所以这里按外面算好的方案
+    /// 逐个颜色格填数字，再点确认。
+    ///
+    /// <paramref name="planJson"/> 形如 {"蓝":2,"火车头":1}。
+    /// </summary>
+    public static string PayWithPlan(string planJson) => Wrap($$"""
+        var plan = {{planJson}};
+        var colorNames = ['火车头','紫','白','黄','橙','黑','红','绿','蓝','棕'];
+
+        function slotInputs(){
+            return [].slice.call(document.querySelectorAll('input')).filter(function(el){
+                var v = el.value;
+                if(v === '' || v === undefined) return false;
+                return /^\d{1,3}$/.test(String(v).trim());
+            });
+        }
+
+        // 给每个数字框找出它对应的颜色（往上找 3 层容器里的颜色文字）
+        function slotColor(el){
+            var box = el.closest('div,li,label');
+            for(var up=0; up<3 && box; up++){
+                var tx = norm(box.innerText || '');
+                for(var i=0;i<colorNames.length;i++){
+                    if(tx.indexOf(colorNames[i]) >= 0) return colorNames[i];
+                }
+                box = box.parentElement;
+            }
+            return '';
+        }
+
+        function setValue(el, v){
+            // React 受控输入：必须走原生 setter 再派发 input 事件，否则值不生效
+            var proto = el.tagName === 'SELECT'
+                ? window.HTMLSelectElement.prototype
+                : window.HTMLInputElement.prototype;
+            var setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+            setter.call(el, String(v));
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+
+        var inputs = slotInputs();
+        if(!inputs.length) return done(false, '付款面板里找不到可填的数字格');
+
+        var filled = 0;
+        var unknown = [];
+        for(var i=0;i<inputs.length;i++){
+            var el = inputs[i];
+            var c = slotColor(el);
+            if(!c){ unknown.push(i); continue; }
+            var want = plan[c] || 0;
+            if(String(el.value).trim() !== String(want)) { setValue(el, want); filled++; }
+        }
+
+        var ok = btnByText('确认修建') || btnByText('确认铺路');
+        if(!ok) return done(false, '填完付款后找不到「确认修建」');
+        if(dis(ok)) return done(false, '「确认修建」不可用（方案可能不合法）');
+        realClick(ok);
+
+        return done(true, '已按方案填 ' + filled + ' 格并确认修建'
+            + (unknown.length ? '（' + unknown.length + ' 格未识别颜色）' : ''));
+        """);
+
+    /// <summary>
+    /// 确认付款面板里的修路。
+    ///
+    /// 有些路线（英国版「任意同色」等）不走「XX N 修建」按钮，而是：
+    /// 选中路线 → 出现颜色格 + 「推荐支付」 + 「确认修建」。
+    /// 逐个填颜色格要猜每种颜色填几张，容易填错；
+    /// 「推荐支付」是游戏自己算的合法方案，点它再确认最稳。
+    /// </summary>
+    public static string ConfirmPayment() => Wrap("""
+        var rec = btnByText('推荐支付') || btnByText('推荐方案');
+        var recClicked = false;
+        if(rec && !dis(rec)){ realClick(rec); recClicked = true; }
+
+        var ok = btnByText('确认修建') || btnByText('确认铺路');
+        if(!ok) return done(false, '付款面板里找不到「确认修建」');
+        if(dis(ok)) return done(false, '「确认修建」不可用（资源可能不够）');
+        realClick(ok);
+
+        return done(true, (recClicked ? '已点推荐支付并确认修建' : '已确认修建'));
         """);
 
     /// <summary>取消当前选择（回到中性状态）。</summary>

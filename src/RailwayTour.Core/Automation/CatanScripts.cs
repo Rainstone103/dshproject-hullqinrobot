@@ -238,6 +238,53 @@ public static class CatanScripts
         return done(true, '已确认');
         """);
 
+    /// <summary>
+    /// 弃牌：点底部资源卡凑够张数，再点确认。
+    ///
+    /// 掷出 7 且手牌超过 7 张时必须弃到剩一半（向下取整），
+    /// 这一步不做完页面不会让你移强盗。之前完全没实现，
+    /// AI 掷出 7 后就卡死在「移动强盗」上——其实在等弃牌。
+    ///
+    /// <paramref name="counts"/> 是要丢的各资源张数，下标对应 0木 1砖 2羊 3麦 4矿。
+    /// </summary>
+    public static string DiscardResources(int[] counts) => Wrap($$"""
+        var want = {{System.Text.Json.JsonSerializer.Serialize(counts)}};
+
+        // 按 ktd-card-rN 的颜色分类收集底部卡牌
+        var byRes = {};
+        var cards = [].slice.call(document.querySelectorAll('.ktd-card'));
+        for(var i=0;i<cards.length;i++){
+          var el = cards[i];
+          var r = el.getBoundingClientRect();
+          if(r.width < 8 || r.height < 8) continue;
+          var cls = (el.className||'').toString();
+          var m = cls.match(/ktd-card-r(\d+)/);
+          if(!m) continue;
+          var res = parseInt(m[1], 10);
+          if(!byRes[res]) byRes[res] = [];
+          byRes[res].push(el);
+        }
+
+        var clicked = 0;
+        for(var res2=0; res2<want.length; res2++){
+          var need = want[res2] || 0;
+          var list = byRes[res2] || [];
+          for(var k=0; k<need && k<list.length; k++){
+            realClick(list[k]);
+            clicked++;
+          }
+        }
+
+        if(clicked === 0) return done(false, '没有可点的资源卡（可能已弃完）');
+
+        // 确认按钮：文案就是「确认」
+        var ok = btns().filter(function(b){ return stripEmoji(txt(b)) === '确认' && !dis(b); });
+        if(!ok.length) return done(true, '已选 ' + clicked + ' 张，但没找到确认按钮');
+
+        realClick(ok[0]);
+        return done(true, '已弃 ' + clicked + ' 张资源并确认');
+        """);
+
     /// <summary>买发展卡。</summary>
     public static string BuyDevCard() => Wrap("""
         var b = btnExact('买发展卡');

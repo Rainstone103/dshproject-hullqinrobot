@@ -279,11 +279,32 @@
     }
   }
 
+  // 我是第几个玩家（0 起）。
+  // 建筑的填充色是 url(#vr0)/url(#vr1)，编号对应「玩家顺序」，
+  // 而座位 id userseatN 也是玩家顺序，所以用我的座位索引。
+  var myOwnerIndex = -1;
+  for (var msi = 0; msi < out.seats.length; msi++) {
+    if (out.seats[msi].isMe) { myOwnerIndex = msi; break; }
+  }
+
   function collect(prefix) {
     return [].slice.call(document.querySelectorAll('g[id^="' + prefix + '"]')).map(function (g) {
       var b = g.getBoundingClientRect();
+
+      // 归属：建筑的填充是 url(#vrN)/url(#crN)/url(#lgN)，N 是玩家编号。
+      // 座位卡片里我的座位是第几个，建筑就属于第几个玩家。
+      // 不区分归属的话，VictoryPoints 会把对手的建筑算进自己的分。
+      var owner = -1;
+      var kids = [].slice.call(g.querySelectorAll('*'));
+      for (var ki = 0; ki < kids.length; ki++) {
+        var f = kids[ki].getAttribute('fill') || '';
+        var fm = f.match(/url\(#(?:vr|cr|lg)(\d+)\)/);
+        if (fm) { owner = parseInt(fm[1], 10); break; }
+      }
+
       if (b.width > 0 && b.height > 0) {
-        return { id: g.id, x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height / 2) };
+        return { id: g.id, x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height / 2),
+                 owner: owner, isMine: owner >= 0 && owner === myOwnerIndex };
       }
       // 退化路径：用内部 use 的 x/y
       var u = g.querySelector('use');
@@ -291,9 +312,9 @@
         var ux = parseFloat(u.getAttribute('x') || '0');
         var uy = parseFloat(u.getAttribute('y') || '0');
         var sp = svgPointToScreen(ux, uy);
-        if (sp) return { id: g.id, x: sp.x, y: sp.y };
+        if (sp) return { id: g.id, x: sp.x, y: sp.y, owner: owner, isMine: owner >= 0 && owner === myOwnerIndex };
       }
-      return { id: g.id, x: 0, y: 0 };
+      return { id: g.id, x: 0, y: 0, owner: owner, isMine: false };
     });
   }
   out.buildings.villages = collect('vill');
@@ -424,6 +445,49 @@
     });
   });
 
+  // ---------- 弃牌（掷出 7 且手牌超 7 张）----------
+  // 提示形如「请选择丢弃的资源卡: 0/9」，必须凑够张数才能确认，
+  // 确认完才轮到移动强盗。之前完全没实现这一步，
+  // AI 掷出 7 后就卡死在「移动强盗」上（其实是在等弃牌）。
+  var discardHint = '';
+  var discardNeed = 0;
+  var discardPicked = 0;
+  var discardFound = false;
+  var textEls = [].slice.call(document.querySelectorAll('div,span,p'));
+  for (var di = 0; di < textEls.length; di++) {
+    var dt = (textEls[di].innerText || '').replace(/\s+/g, ' ').trim();
+    if (dt.indexOf('丢弃的资源卡') < 0 || dt.length > 80) continue;
+    var dm = dt.match(/(\d+)\s*\/\s*(\d+)/);
+    if (!dm) continue;
+    discardFound = true;
+    discardHint = dt;
+    discardPicked = parseInt(dm[1], 10);
+    discardNeed = parseInt(dm[2], 10);
+    break;
+  }
+  out.mustDiscard = discardFound;
+  out.discardNeed = discardNeed;
+  out.discardPicked = discardPicked;
+  out.discardHint = discardHint;
+
+  // 弃牌阶段可选的颜色卡（底部 .ktd-card，按颜色分 class）
+  out.discardCards = [];
+  if (discardFound) {
+    [].slice.call(document.querySelectorAll('.ktd-card')).forEach(function (el) {
+      var r = el.getBoundingClientRect();
+      if (r.width < 8 || r.height < 8) return;
+      // 颜色靠 ktd-card-rN class 区分：r0 木 r1 砖 r2 羊 r3 麦 r4 矿
+      var cls = (el.className || '').toString();
+      var m = cls.match(/ktd-card-r(\d+)/);
+      out.discardCards.push({
+        index: out.discardCards.length,
+        res: m ? parseInt(m[1], 10) : -1,
+        x: Math.round(r.x + r.width / 2),
+        y: Math.round(r.y + r.height / 2)
+      });
+    });
+  }
+
   // ---------- 阶段判定 ----------
   var hasBoard = !!document.querySelector('svg#svg');
   var inRoom = /\/ktd\/[^\/?#]+/.test(location.pathname);
@@ -431,6 +495,9 @@
 
   if (!inRoom) {
     out.phase = 'Home';
+  } else if (discardFound) {
+    // 弃牌优先于一切：这一步不做完，页面不会让你掷骰子或移强盗
+    out.phase = 'Discarding';
   } else if (out.statusText.indexOf('等待你修建村庄') >= 0) {
     out.phase = 'SetupHouse';
   } else if (out.statusText.indexOf('等待你修建道路') >= 0) {
@@ -452,10 +519,12 @@
   // 轮到我：能点任何动作就算我的回合
   out.isMyTurn = !!(out.canRoll || out.canEnd || out.canBuildHouse || out.canBuildRoad ||
                     out.canBuildCity || out.canBuyDev || out.canTrade ||
+                    discardFound ||
                     out.phase === 'SetupHouse' || out.phase === 'SetupRoad');
 
   // ---------- 可用动作 ----------
   var acts = [];
+  if (discardFound) acts.push('DiscardResource');
   if (out.phase === 'SetupHouse') acts.push('PlaceHouse');
   if (out.phase === 'SetupRoad') acts.push('PlaceRoad');
   if (out.phase === 'Playing') {

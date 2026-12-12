@@ -42,6 +42,20 @@ public sealed class GameAction
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<int>? TicketIds { get; set; }
 
+    /// <summary>
+    /// 修路时自己指定的付款组合：颜色 → 张数。
+    ///
+    /// 由 AI 决定花哪几张，而不是一律用页面默认的「推荐支付」。
+    /// 例如要攒 6 张蓝修长路，修短途时就该花红/橙，别动蓝。
+    /// 为空表示让程序按启发式挑。
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<TrainColor, int>? PayPlan { get; set; }
+
+    /// <summary>付款理由（回放里能看出它为什么这么花）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PayReason { get; set; }
+
     /// <summary>AI 的思考文本（回放用）。</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Reasoning { get; set; }
@@ -133,6 +147,40 @@ public sealed class GameAction
             if (TryGet(root, "reasoning", out var rEl) || TryGet(root, "thinking", out rEl) || TryGet(root, "reason", out rEl) || TryGet(root, "thought", out rEl))
             {
                 action.Reasoning = rEl.ValueKind == JsonValueKind.String ? rEl.GetString() : rEl.ToString();
+            }
+
+            // 付款组合：{"payPlan":{"蓝":2,"火车头":1}} 或 {"payPlan":[{"color":"蓝","count":2}]}
+            if (TryGet(root, "payPlan", out var ppEl) || TryGet(root, "pay_plan", out ppEl) || TryGet(root, "pay", out ppEl))
+            {
+                var plan = new Dictionary<TrainColor, int>();
+                if (ppEl.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var p in ppEl.EnumerateObject())
+                    {
+                        var c = TrainColorExtensions.ParseColor(p.Name);
+                        if (c == TrainColor.Unknown) continue;
+                        var n = p.Value.ValueKind == JsonValueKind.Number && p.Value.TryGetInt32(out var v) ? v : 0;
+                        if (n > 0) plan[c] = n;
+                    }
+                }
+                else if (ppEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in ppEl.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        if (!TryGet(item, "color", out var cEl)) continue;
+                        var c = TrainColorExtensions.ParseColor(cEl.ValueKind == JsonValueKind.String ? cEl.GetString() : cEl.ToString());
+                        if (c == TrainColor.Unknown) continue;
+                        var n = TryGet(item, "count", out var nEl) && nEl.ValueKind == JsonValueKind.Number && nEl.TryGetInt32(out var v) ? v : 0;
+                        if (n > 0) plan[c] = n;
+                    }
+                }
+                if (plan.Count > 0) action.PayPlan = plan;
+            }
+
+            if (TryGet(root, "payReason", out var prEl) || TryGet(root, "pay_reason", out prEl))
+            {
+                action.PayReason = prEl.ValueKind == JsonValueKind.String ? prEl.GetString() : prEl.ToString();
             }
 
             return action.Kind == ActionKind.Unknown ? null : action;

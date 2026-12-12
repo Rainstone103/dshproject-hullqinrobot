@@ -361,6 +361,54 @@
   out.canPrevClaim = !isDisabled(btnByText('上一条可修'));
   out.canNextClaim = !isDisabled(btnByText('下一条可修'));
 
+  // ---------- 付款面板（另一种修路界面）----------
+  // 有些路线（如英国版的「任意同色」）不走「XX N 修建」按钮，而是：
+  // 选中路线 → 出现颜色格 + 「推荐支付」 + 「确认修建」。
+  // 以前只认「XX N 修建」，遇到这种界面 claimOptions 为空，
+  // AI 就以为没法修路，一直卡着不打。
+  var payConfirm = btnByText('确认修建') || btnByText('确认铺路');
+  var payRecommend = btnByText('推荐支付') || btnByText('推荐方案');
+  var hasPayPanel = !!(payConfirm || payRecommend)
+    || !!document.querySelector('.pay-panel, [class*="payment"], [class*="PayPanel"]');
+
+  out.hasPaymentPanel = hasPayPanel;
+  out.canRecommendPay = !!payRecommend && !isDisabled(payRecommend);
+  out.canConfirmPay = !!payConfirm && !isDisabled(payConfirm);
+  out.paymentHint = hasPayPanel ? '付款面板已打开' : '';
+
+  // 付款面板里每种颜色当前填了几张。
+  // 界面是「色块标签 + 下方数字格」，标签和数字是两个相邻元素。
+  // 必须读出来才能判断「推荐方案有没有吃掉我留着修长路的颜色」。
+  var paySlots = [];
+  if (hasPayPanel) {
+    var colorNames = ['火车头', '紫', '白', '黄', '橙', '黑', '红', '绿', '蓝', '棕'];
+    var inputs = [].slice.call(document.querySelectorAll('input')).filter(function (el) {
+      var v = el.value;
+      if (v === '' || v === undefined) return false;
+      return /^\d{1,3}$/.test(String(v).trim());
+    });
+
+    // 优先：每个数字框往上找同容器里的颜色文字
+    inputs.forEach(function (el) {
+      var box = el.closest('div,li,label');
+      var name = '';
+      for (var up = 0; up < 3 && box && !name; up++) {
+        var tx = norm(box.innerText || '');
+        for (var ci = 0; ci < colorNames.length; ci++) {
+          if (tx.indexOf(colorNames[ci]) >= 0) { name = colorNames[ci]; break; }
+        }
+        box = box.parentElement;
+      }
+      if (!name) return;
+      paySlots.push({
+        color: name,
+        value: parseInt(String(el.value).trim(), 10) || 0,
+        disabled: isDisabled(el)
+      });
+    });
+  }
+  out.paymentSlots = paySlots;
+
   // ---------- 可用动作 ----------
   var acts = [];
   if (out.phase === 'TicketChoice') {
@@ -379,6 +427,7 @@
   // 所以只要轮到自己、且地图上有未占用的路线，就算 ClaimRoute 可用。
   if (out.phase === 'Playing') {
     if (claimButtons.some(function (c) { return !c.disabled; })) acts.push('ClaimRoute');
+    else if (hasPayPanel) acts.push('ClaimRoute');   // 付款面板已开，直接确认即可
     else if (out.isMyTurn && out.routes.some(function (r) { return !r.occupied; })) acts.push('ClaimRoute');
   }
   if (out.hasStartButton && out.startEnabled) acts.push('StartGame');

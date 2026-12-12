@@ -40,6 +40,30 @@ public sealed class PageProbe
     [JsonPropertyName("nickname")] public string Nickname { get; set; } = string.Empty;
     [JsonPropertyName("canPrevClaim")] public bool CanPrevClaim { get; set; }
     [JsonPropertyName("canNextClaim")] public bool CanNextClaim { get; set; }
+
+    /// <summary>
+    /// 付款面板是否打开。
+    ///
+    /// 有些路线（英国版「任意同色」等）不走「XX N 修建」按钮，而是
+    /// 选中路线 → 颜色格 + 「推荐支付」 + 「确认修建」。
+    /// 旧逻辑只认前者，遇到这种界面就以为不能修路，AI 一直不打。
+    /// </summary>
+    [JsonPropertyName("hasPaymentPanel")] public bool HasPaymentPanel { get; set; }
+
+    /// <summary>付款面板里「推荐支付」是否可点（游戏会自动填一套合法方案）。</summary>
+    [JsonPropertyName("canRecommendPay")] public bool CanRecommendPay { get; set; }
+
+    /// <summary>付款面板里「确认修建」是否可点。</summary>
+    [JsonPropertyName("canConfirmPay")] public bool CanConfirmPay { get; set; }
+
+    /// <summary>付款面板提示文本。</summary>
+    [JsonPropertyName("paymentHint")] public string PaymentHint { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 付款面板里每种颜色当前填了几张。
+    /// 用来判断「推荐方案有没有吃掉我留着修长路的颜色」。
+    /// </summary>
+    [JsonPropertyName("paymentSlots")] public List<PagePaymentSlot> PaymentSlots { get; set; } = new();
     [JsonPropertyName("startOptions")] public Dictionary<string, JsonElement> StartOptions { get; set; } = new();
 
     private static readonly JsonSerializerOptions Options = new()
@@ -213,4 +237,12 @@ public sealed class PageClaimOption
     [JsonPropertyName("payCount")] public int PayCount { get; set; }
     [JsonPropertyName("disabled")] public bool Disabled { get; set; }
     [JsonPropertyName("text")] public string Text { get; set; } = string.Empty;
+}
+
+/// <summary>付款面板里的一种颜色：当前填了几张。</summary>
+public sealed class PagePaymentSlot
+{
+    [JsonPropertyName("color")] public string Color { get; set; } = string.Empty;
+    [JsonPropertyName("value")] public int Value { get; set; }
+    [JsonPropertyName("disabled")] public bool Disabled { get; set; }
 }

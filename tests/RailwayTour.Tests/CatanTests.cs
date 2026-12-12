@@ -147,13 +147,73 @@ public class CatanTests
     public void VictoryPointsCountBuildingsAndVpCards()
     {
         var s = Snap();
-        s.Villages.Add(new CatanBuilding { Id = "vill0" });
-        s.Villages.Add(new CatanBuilding { Id = "vill1" });
-        s.Cities.Add(new CatanBuilding { Id = "city0" });
+        // 必须标 IsMine：胜利点只算自己的建筑。
+        // 以前把对手的建筑也算进来，AI 会误判自己快赢了。
+        s.Villages.Add(new CatanBuilding { Id = "vill0", IsMine = true });
+        s.Villages.Add(new CatanBuilding { Id = "vill1", IsMine = true });
+        s.Cities.Add(new CatanBuilding { Id = "city0", IsMine = true });
         s.DevCards.Vp = 1;
 
         // 2 村庄 + 1 城市×2 + 1 分数卡 = 5
         Assert.Equal(5, s.VictoryPoints);
+    }
+
+    [Fact]
+    public void VictoryPointsIgnoreOpponentBuildings()
+    {
+        var s = Snap();
+        s.Villages.Add(new CatanBuilding { Id = "vill0", IsMine = true });
+        // 对手的建筑不该计入我的分
+        s.Villages.Add(new CatanBuilding { Id = "vill1", IsMine = false });
+        s.Cities.Add(new CatanBuilding { Id = "city0", IsMine = false });
+
+        Assert.Equal(1, s.VictoryPoints);
+        Assert.Equal(1, s.MyVillages);
+        Assert.Equal(0, s.MyCities);
+    }
+
+    [Fact]
+    public void BuildingQuotasAreEnforced()
+    {
+        var s = Snap();
+
+        // 村庄上限 5
+        for (var i = 0; i < CatanRules.MaxVillages; i++)
+            s.Villages.Add(new CatanBuilding { Id = $"vill{i}", IsMine = true });
+        Assert.False(s.CanPlaceMoreVillages);
+
+        // 但城市还能建：5 个村庄都可以升级成城市（升级时村庄名额退回）
+        Assert.True(s.CanPlaceMoreCities);
+
+        // 城市名额也用完后就不能再建了
+        for (var i = 0; i < CatanRules.MaxCities; i++)
+            s.Cities.Add(new CatanBuilding { Id = $"city{i}", IsMine = true });
+        Assert.False(s.CanPlaceMoreCities);
+    }
+
+    [Fact]
+    public void CityNeedsVillageToUpgrade()
+    {
+        var s = Snap();
+        s.Villages.Add(new CatanBuilding { Id = "vill0", IsMine = true });
+
+        // 有村庄、城市名额未满 → 能升级
+        Assert.True(s.CanPlaceMoreCities);
+
+        s.Cities.Add(new CatanBuilding { Id = "city0", IsMine = true });
+        s.Villages.Clear();   // 村庄升级掉了
+
+        // 没村庄可升级 → 建不了城
+        Assert.False(s.CanPlaceMoreCities);
+    }
+
+    [Fact]
+    public void TwoPlayerWinPointsIsFifteen()
+    {
+        // 2 人局 15 分获胜，3～4 人局 10 分
+        Assert.Equal(15, CatanRules.WinPoints(2));
+        Assert.Equal(10, CatanRules.WinPoints(3));
+        Assert.Equal(10, CatanRules.WinPoints(4));
     }
 
     // ------------------------------------------------------------ 本地算法
@@ -195,10 +255,39 @@ public class CatanTests
         // 资源够城市（麦2矿3）也够村庄
         var res = new CatanResources { Lumber = 1, Brick = 1, Wool = 1, Grain = 2, Ore = 3 };
         var s = Snap(res: res, canHouse: true, canCity: true, canRoad: true);
+        // 城市是把村庄升级来的：没有自己的村庄就建不出来
+        s.Villages.Add(new CatanBuilding { Id = "vill0", IsMine = true });
 
         var a = CatanBrain.Decide(s);
 
         Assert.Equal(CatanOp.BuyCity, a!.Op);   // 城市产出翻倍，优先
+    }
+
+    [Fact]
+    public void DoesNotBuildCityWithoutOwnVillage()
+    {
+        // 资源够城市，但没有自己的村庄可升级 → 不能建城，应该改建村庄
+        var res = new CatanResources { Lumber = 1, Brick = 1, Wool = 1, Grain = 2, Ore = 3 };
+        var s = Snap(res: res, canHouse: true, canCity: true, canRoad: true);
+
+        var a = CatanBrain.Decide(s);
+
+        Assert.NotEqual(CatanOp.BuyCity, a!.Op);
+        Assert.Equal(CatanOp.BuyHouse, a.Op);
+    }
+
+    [Fact]
+    public void DoesNotBuildWhenQuotaFull()
+    {
+        // 村庄名额满了就不该再建村（按钮会置灰，点了没反应会死循环）
+        var res = new CatanResources { Lumber = 9, Brick = 9, Wool = 9, Grain = 9, Ore = 9 };
+        var s = Snap(res: res, canHouse: true, canCity: false, canRoad: false);
+        for (var i = 0; i < CatanRules.MaxVillages; i++)
+            s.Villages.Add(new CatanBuilding { Id = $"vill{i}", IsMine = true });
+
+        var a = CatanBrain.Decide(s);
+
+        Assert.NotEqual(CatanOp.BuyHouse, a?.Op);
     }
 
     [Fact]
