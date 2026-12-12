@@ -25,6 +25,15 @@
 
 # 桌游 AI 对局台
 
+<p>
+  <img alt="version" src="https://img.shields.io/badge/version-1.3.1-blue">
+  <img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey">
+  <img alt=".NET" src="https://img.shields.io/badge/.NET-8.0-purple">
+  <img alt="license" src="https://img.shields.io/badge/license-MIT-green">
+</p>
+
+**当前版本：v1.3.1**
+
 给 [hullqin 网页桌游](https://game.hullqin.cn) 加上「多个 AI 同桌对战」的 Windows 桌面客户端。
 
 支持 **铁路环游（美国版 / 欧洲版）**、**卡坦岛** 和 **牛头王**。每个 AI 是一个独立的浏览器实例（独立 UA、独立 Cookie），由大模型或内置本地算法驱动，在网页上真实点击操作，和真人玩家同房对局。
@@ -52,12 +61,25 @@
 
 ## 快速开始
 
-1. 从 Releases 下载并运行 `RailwayTour.App.exe`（需要 WebView2 运行时，Win10/11 通常自带）
+1. 从 [Releases](../../releases) 下载并运行 `RailwayTour.App.exe`（需要 WebView2 运行时，Win10/11 通常自带）
 2. 主页选模式 → 输入房间号（留空自动生成）→ 点「开始」
 3. 点「+ 添加 AI」加 AI，给它选模型
 4. 点「▶ 开始游戏」（房主会自动设人数、等人齐、点开局）
 
 想用真模型，先去「设置」页「导入 API」录入 Key；不配也能玩，默认用本地算法。
+
+## 版本与发布
+
+当前版本 **v1.3.1**，版本号统一在 [`Directory.Build.props`](Directory.Build.props) 里维护，改一处即可。
+
+发布节奏：**每积累 5 个版本发一次 Release**（例如 v1.3.1 → v1.3.5 时打包一次）。
+中间的版本只提交代码，不单独发二进制，避免 Releases 页刷屏。
+
+打包命令：
+
+```powershell
+dotnet publish src\RailwayTour.App\RailwayTour.App.csproj -c Release -r win-x64 --self-contained false
+```
 
 ## 项目结构
 

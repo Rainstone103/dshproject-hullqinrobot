@@ -43,6 +43,9 @@ public sealed class CatanBot : IGameBot
 
     private readonly List<string> _history = new();
     private readonly HashSet<int> _failedTargets = new();
+
+    /// <summary>本回合已尝试过的强盗地块（避免反复点同一个无效格）。</summary>
+    private readonly HashSet<int> _robberTried = new();
     private int _lastTargetCount = -1;
     private bool _joined;
     private bool _started;
@@ -281,24 +284,40 @@ public sealed class CatanBot : IGameBot
     // ---------------------------------------------------------------- 正常回合
 
     /// <summary>
+    /// <summary>
     /// 移动强盗。掷出 7 之后必须做，否则页面一直停在「等待你移动强盗」。
-    /// 优先挪到别人村庄/城市多、且自己不在的地块。
+    ///
+    /// 踩过的坑：原来永远取 targets[0]，而强盗本来就在那块地上，
+    /// 点它等于没点，页面状态不变，于是无限循环刷「移动强盗 → 已点击」。
+    /// 现在排除强盗当前所在地块，并记住本回合点过的，逐个换。
     /// </summary>
     private async Task<bool> MoveRobberAsync(CancellationToken ct)
     {
+        var probe = await ProbeAsync(ct);
         var raw = await _exec(CatanScripts.RobberTargets(), ct);
         var targets = ParseTargets(raw);
-        if (targets.Count == 0)
+
+        // 排除强盗当前所在地块：点它不会有任何反应
+        var current = probe?.Robber ?? -1;
+        var candidates = targets.Where(t => t.Index != current).ToList();
+        if (candidates.Count == 0) candidates = targets;
+
+        if (candidates.Count == 0)
         {
             await _log($"[{_options.Nickname}] 强盗：没有可移动的地块");
             await Task.Delay(_options.PollIntervalMs, ct);
             return false;
         }
 
-        // 简单策略：按顺序挑一个（地块上别人建筑越多越好，探测没暴露这个信息时就用第一个）
-        var pick = targets[0];
+        // 本回合内换着点，避免反复点同一个无效地块
+        var pick = candidates.FirstOrDefault(t => !_robberTried.Contains(t.Index));
+        if (pick.Index < 0 || _robberTried.Contains(pick.Index)) pick = candidates[0];
+        _robberTried.Add(pick.Index);
+
         var moved = await _clickAt(pick.X, pick.Y, ct);
-        await _log($"[{_options.Nickname}] 移动强盗 → 地块 {pick.Tile} ({(int)pick.X},{(int)pick.Y}) → {(moved ? "已点击" : "点击失败")}");
+        await _log($"[{_options.Nickname}] 移动强盗 → 地块 {pick.Tile} ({(int)pick.X},{(int)pick.Y})" +
+                   (pick.Index == current ? "（警告：这是强盗当前所在格）" : "") +
+                   $" → {(moved ? "已点击" : "点击失败")}");
 
         if (!moved) return false;
 
@@ -311,6 +330,7 @@ public sealed class CatanBot : IGameBot
         var after = await ProbeAsync(ct);
         if (after != null && !after.StatusText.Contains("移动强盗", StringComparison.Ordinal))
         {
+            _robberTried.Clear();
             await _log($"[{_options.Nickname}] 强盗已移动：{after.StatusText}");
             return true;
         }

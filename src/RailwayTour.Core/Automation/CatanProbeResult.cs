@@ -31,6 +31,18 @@ public sealed class CatanProbeResult
     [JsonPropertyName("bank")] public CatanResources Bank { get; set; } = new();
     [JsonPropertyName("bankDev")] public int BankDev { get; set; }
 
+    /// <summary>是否成功从 React 内部状态读到银行/手牌（比 DOM 文本可靠）。</summary>
+    [JsonPropertyName("usedGameState")] public bool UsedGameState { get; set; }
+
+    /// <summary>银行交易比例（基础 4:1，有港口更低）。</summary>
+    [JsonPropertyName("tradeRatio")] public int TradeRatio { get; set; } = 4;
+
+    /// <summary>现在手里够比例、可以拿来换的资源。</summary>
+    [JsonPropertyName("tradableResources")] public List<string> TradableResources { get; set; } = new();
+
+    /// <summary>现在能不能交易（手里有够比例的同种资源）。</summary>
+    [JsonPropertyName("canTradeNow")] public bool CanTradeNow { get; set; }
+
     [JsonPropertyName("buildings")] public CatanBuildings Buildings { get; set; } = new();
     [JsonPropertyName("placeTargets")] public List<CatanTarget> PlaceTargets { get; set; } = new();
     [JsonPropertyName("ports")] public List<CatanTarget> Ports { get; set; } = new();
@@ -139,6 +151,9 @@ public sealed class CatanProbeResult
             CanBuildHouse = CanBuildHouse,
             CanBuildCity = CanBuildCity,
             CanTrade = CanTrade,
+            TradeRatio = TradeRatio,
+            TradableResources = TradableResources,
+            CanTradeNow = CanTradeNow,
             LastDice = LastDice,
             Robber = Robber
         };

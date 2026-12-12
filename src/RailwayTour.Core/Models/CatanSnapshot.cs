@@ -54,6 +54,15 @@ public sealed class CatanSnapshot
     public bool CanBuildCity { get; set; }
     public bool CanTrade { get; set; }
 
+    /// <summary>银行交易比例（基础 4:1，有港口更低）。</summary>
+    public int TradeRatio { get; set; } = 4;
+
+    /// <summary>手里够比例、可以拿来换的资源（英文键名）。</summary>
+    public List<string> TradableResources { get; set; } = new();
+
+    /// <summary>现在能不能交易。手里不足 4 张同种时点交易毫无反应。</summary>
+    public bool CanTradeNow { get; set; }
+
     public int LastDice { get; set; }
     public int Robber { get; set; } = -1;
 

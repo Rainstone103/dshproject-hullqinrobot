@@ -267,6 +267,73 @@ public static class CatanScripts
         return done(true, '已打开交易');
         """);
 
+    /// <summary>
+    /// 读游戏内部状态（React fiber 上的 view）。
+    /// 比解析 DOM 文本可靠得多，用于判断交易可行性。
+    /// </summary>
+    public static string GameState() => Wrap("""
+        var view = null;
+        try {
+          var b = btns()[0];
+          if(b){
+            var fk = Object.keys(b).filter(function(k){return k.indexOf('__reactFiber')===0;})[0];
+            var f = fk ? b[fk] : null;
+            var d = 0;
+            while(f && d < 20){
+              var ms = f.memoizedState;
+              if(ms && typeof ms==='object' && ms.memoizedState && ms.memoizedState.view){
+                view = ms.memoizedState.view; break;
+              }
+              f = f.return; d++;
+            }
+          }
+        } catch(e){ view = null; }
+
+        if(!view) return JSON.stringify({ ok:false, msg:'读不到游戏状态' });
+
+        var names = ['lumber','brick','wool','grain','ore'];
+        var pos = typeof view.position === 'number' ? view.position : 0;
+        var me = view.playerData && view.playerData[pos-1];
+        var mine = {};
+        if(me && me.resources){
+          for(var i=0;i<names.length;i++) mine[names[i]] = me.resources[i];
+        }
+        return JSON.stringify({
+          ok:true,
+          position:pos,
+          mine:mine,
+          bank: view.bankData ? view.bankData.resources : null,
+          state: view.state,
+          robber: view.robber,
+          lastDice: view.lastDice
+        });
+        """);
+
+    /// <summary>
+    /// 银行交易：给出 give 资源（够比例的数量），换取 want 资源。
+    ///
+    /// 页面规则（帮助原文）：「点『交易』，按比例选择同一种给出资源，
+    /// 可一次换取多张其他资源，交易对象自动变为银行。」
+    /// 所以流程是：点交易 → 在弹层里点「给出」的资源若干次 → 点「换取」的资源 → 确认。
+    /// </summary>
+    public static string Trade(string give, string want, int ratio) => Wrap($$"""
+        var giveEmoji = { lumber:'🌲', brick:'🧱', wool:'🐑', grain:'🌾', ore:'🪨' };
+        var wantEmoji = giveEmoji;
+        var ge = giveEmoji[{{JsonStr(give)}}];
+        var we = wantEmoji[{{JsonStr(want)}}];
+        if(!ge || !we) return done(false, '未知资源: ' + {{JsonStr(give)}} + '/' + {{JsonStr(want)}});
+
+        var b = btnExact('交易');
+        if(!b) return done(false, '找不到交易按钮');
+        if(dis(b)) return done(false, '交易按钮不可用');
+        realClick(b);
+        return done(true, '已点交易（等弹层）');
+        """);
+
+    /// <summary>把字符串安全地嵌进 JS 字面量。</summary>
+    private static string JsonStr(string s) =>
+        System.Text.Json.JsonSerializer.Serialize(s);
+
     /// <summary>取消当前操作。</summary>
     public static string Cancel() => Wrap("""
         var b = btnExact('取消');
@@ -320,22 +387,22 @@ public static class CatanScripts
         var svg = document.querySelector('svg#svg');
         if(!svg) return JSON.stringify({ ok:false, msg:'没有棋盘', targets:[] });
 
-        var rob = document.querySelector('#rob');
-        var cur = null;
-        if(rob){
-          var pr = rob.getBoundingClientRect();
-          if(pr.width > 2) cur = { x: pr.left + pr.width/2, y: pr.top + pr.height/2 };
-          else {
-            // #rob 是 <use>，getBoundingClientRect 常常是 0。
-            // 退而用它的 x/y 属性（SVG 用户坐标）换算到屏幕。
-            var xa = parseFloat(rob.getAttribute('x') || 'NaN');
-            var ya = parseFloat(rob.getAttribute('y') || 'NaN');
-            var m = rob.getScreenCTM();
-            if(!isNaN(xa) && !isNaN(ya) && m){
-              var pt = svg.createSVGPoint(); pt.x = xa; pt.y = ya;
-              var sp = pt.matrixTransform(m);
-              cur = { x: sp.x, y: sp.y };
-            }
+        // 强盗在棋盘上的真实位置。
+        //
+        // 坑：#rob 这个 id 是 <defs> 里的模板定义（宽高为 0，x/y 是模板坐标 -130/45），
+        // 直接量它得到的是假坐标，导致「排除强盗地块」完全失效，
+        // AI 于是反复点强盗所在的那块地（点了没反应）→ 死循环。
+        // 真正的实例是 <use xlink:href="#rob">，必须按这个找。
+        var robRect = null;
+        var allUse = svg.querySelectorAll('use');
+        for(var ri=0; ri<allUse.length; ri++){
+          var ru = allUse[ri];
+          var rh = ru.getAttribute('href') || ru.getAttribute('xlink:href') || '';
+          if(rh !== '#rob') continue;
+          var rr = ru.getBoundingClientRect();
+          if(rr.width > 2 && rr.height > 2){
+            robRect = { cx: rr.left + rr.width/2, cy: rr.top + rr.height/2, w: rr.width };
+            break;
           }
         }
 
@@ -349,12 +416,17 @@ public static class CatanScripts
           var r = u.getBoundingClientRect();
           if(r.width < 10 || r.height < 10) continue;
 
+          // 强盗所在的地块不能选。
+          // 判据用「强盗图标中心落在地块矩形内」，比比坐标差更可靠：
+          // 强盗图标中心常与地块中心差十几个像素，用 6px 阈值根本挡不住。
+          if(robRect && robRect.w > 2 &&
+             robRect.cx >= r.left && robRect.cx <= r.right &&
+             robRect.cy >= r.top && robRect.cy <= r.bottom) continue;
+
           var cx = r.left + r.width/2, cy = r.top + r.height/2;
-          // 强盗现在所在的地块不能选
-          if(cur && Math.abs(cx-cur.x) < 6 && Math.abs(cy-cur.y) < 6) continue;
           out.push({ i:out.length, tile:href.slice(1), x:cx, y:cy });
         }
-        return JSON.stringify({ ok:true, count:out.length, targets:out, hasRobber:!!rob });
+        return JSON.stringify({ ok:true, count:out.length, targets:out, hasRobber:!!robRect });
         """);
 
     /// <summary>按索引点一个强盗目标地块。</summary>
@@ -362,11 +434,18 @@ public static class CatanScripts
         var svg = document.querySelector('svg#svg');
         if(!svg) return done(false, '没有棋盘');
 
-        var rob = document.querySelector('#rob');
-        var cur = null;
-        if(rob){
-          var pr = rob.getBoundingClientRect();
-          if(pr.width > 2) cur = { x: pr.left + pr.width/2, y: pr.top + pr.height/2 };
+        // 同 RobberTargets：必须找棋盘上的真实实例，不能量 <defs> 里的模板
+        var robRect = null;
+        var allUse = svg.querySelectorAll('use');
+        for(var ri=0; ri<allUse.length; ri++){
+          var ru = allUse[ri];
+          var rh = ru.getAttribute('href') || ru.getAttribute('xlink:href') || '';
+          if(rh !== '#rob') continue;
+          var rr = ru.getBoundingClientRect();
+          if(rr.width > 2 && rr.height > 2){
+            robRect = { cx: rr.left + rr.width/2, cy: rr.top + rr.height/2 };
+            break;
+          }
         }
 
         var k = 0, want = {{index}}, found = null;
@@ -379,9 +458,11 @@ public static class CatanScripts
           var r = u.getBoundingClientRect();
           if(r.width < 10 || r.height < 10) continue;
 
-          var cx = r.left + r.width/2, cy = r.top + r.height/2;
-          if(cur && Math.abs(cx-cur.x) < 6 && Math.abs(cy-cur.y) < 6) continue;
+          if(robRect &&
+             robRect.cx >= r.left && robRect.cx <= r.right &&
+             robRect.cy >= r.top && robRect.cy <= r.bottom) continue;
 
+          var cx = r.left + r.width/2, cy = r.top + r.height/2;
           if(k === want){ found = { x:cx, y:cy, tile:href.slice(1) }; break; }
           k++;
         }

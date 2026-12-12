@@ -118,7 +118,26 @@ public static class CatanBrain
             };
         }
 
-        // 6) 什么都做不了 → 结束回合
+        // 6) 手里某种资源攒够交易比例（基础 4:1）就去换缺的。
+        //
+        // 踩过的坑：不知道交易比例，AI 拿 3 张木头也去点「交易」，
+        // 页面毫无反应（不足 4 张换不了），于是空转。
+        // 现在只有真的够比例才尝试，并且优先换「最缺的那一种」。
+        if (snap.CanTradeNow && snap.TradableResources.Count > 0)
+        {
+            var give = PickTradeGive(snap);
+            var want = PickTradeWant(snap);
+            if (give != null && want != null)
+            {
+                return new CatanAction
+                {
+                    Op = CatanOp.Trade,
+                    Reasoning = $"本地算法：用 {snap.TradeRatio} 张{give} 换 {want}"
+                };
+            }
+        }
+
+        // 7) 什么都做不了 → 结束回合
         if (snap.CanEnd)
         {
             return new CatanAction
@@ -129,6 +148,40 @@ public static class CatanBrain
         }
 
         return null;
+    }
+
+    /// <summary>挑一种「多到能换」的资源给出：优先最多的那种。</summary>
+    private static string? PickTradeGive(CatanSnapshot snap)
+    {
+        var res = snap.Resources;
+        var candidates = new List<(string Name, int Count)>
+        {
+            ("lumber", res.Lumber), ("brick", res.Brick), ("wool", res.Wool),
+            ("grain", res.Grain), ("ore", res.Ore)
+        };
+
+        var tradable = snap.TradableResources.ToHashSet();
+        return candidates
+            .Where(c => tradable.Contains(c.Name) && c.Count >= snap.TradeRatio)
+            .OrderByDescending(c => c.Count)
+            .Select(c => c.Name)
+            .FirstOrDefault();
+    }
+
+    /// <summary>挑一种最缺的资源去换：优先 0 张的，其次最少的。</summary>
+    private static string? PickTradeWant(CatanSnapshot snap)
+    {
+        var res = snap.Resources;
+        var candidates = new List<(string Name, int Count)>
+        {
+            ("lumber", res.Lumber), ("brick", res.Brick), ("wool", res.Wool),
+            ("grain", res.Grain), ("ore", res.Ore)
+        };
+
+        return candidates
+            .OrderBy(c => c.Count)
+            .Select(c => c.Name)
+            .FirstOrDefault();
     }
 
     /// <summary>

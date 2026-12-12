@@ -157,13 +157,19 @@
 
   // 「你暂无资源卡」= 真的没牌
   if (bodyText.indexOf('你暂无资源卡') < 0) {
-    // 只统计「手牌区」：从资源图标行到「你暂无发展卡」之间
+    // 手牌区在「💰交易」之后、银行「🏦」之前。
+    //
+    // 坑：原来用「你暂无发展卡」当结束边界，但那个字样只在没有发展卡时出现；
+    // 有发展卡时找不到，边界退化到全文末尾，会把银行数字也算进手牌。
+    // 更稳的边界是银行标记 🏦，它永远在手牌之后。
     var handStart = bodyText.indexOf('💰交易');
-    var handEnd = bodyText.indexOf('你暂无发展卡');
     if (handStart < 0) handStart = 0;
-    if (handEnd < 0) handEnd = bodyText.length;
+    var bankStart = bodyText.indexOf('🏦');
+    var handEnd = bankStart > handStart ? bankStart : bodyText.length;
     var handText = bodyText.slice(handStart, handEnd);
 
+    // 去掉「你暂无发展卡」之前的部分不算手牌，但发展卡区本身没有资源 emoji，
+    // 所以直接统计即可（bankStart 已经把它们排除在外）。
     Object.keys(emojiMap).forEach(function (e) {
       var re = new RegExp(e, 'g');
       var mm = handText.match(re);
@@ -171,6 +177,91 @@
     });
   }
   out.resourceTotal = Object.keys(out.resources).reduce(function (s, k) { return s + out.resources[k]; }, 0);
+
+  // ---------- 银行剩余 ----------
+  // 页面底部「🏦 🌲 19 18 -1 🧱 17 …」是银行库存。
+  //
+  // 踩过的坑：
+  //  1. bank 原来只初始化为全 0、从来没被赋值，于是模型总说「银行资源全空」，
+  //     明明有 18 张木头也认为换不到，白白放弃交易、一直空转「结束回合」。
+  //  2. 直接 match /🌲\s*(\d+)/ 会把旁边的变化量也吃进来（「19 18 -1」里的 18）。
+  var bankAt = bodyText.indexOf('🏦');
+  if (bankAt >= 0) {
+    var bankText = bodyText.slice(bankAt, bankAt + 260);
+    Object.keys(emojiMap).forEach(function (e) {
+      var re = new RegExp(e + '\\s+(\\d{1,3})');
+      var mm = bankText.match(re);
+      if (mm) out.bank[emojiMap[e]] = parseInt(mm[1], 10);
+    });
+    var dm = bankText.match(/🔨\s+(\d{1,3})/);
+    if (dm) out.bank.dev = parseInt(dm[1], 10);
+  }
+  out.bankDev = out.bank.dev;
+
+  // ---------- 直接从游戏内部状态读（比解析 DOM 文本可靠得多） ----------
+  //
+  // hullqin 用 React，棋盘状态挂在 fiber 上：view.bankData / view.playerData。
+  // 资源顺序固定 [木, 砖, 羊, 麦, 矿]。DOM 文本会被「+1 -1」这类变化量污染，
+  // 内部状态不会，所以能读到就用它覆盖。
+  var gameView = null;
+  try {
+    // 遍历所有元素找带 React fiber 的（第一个 button 不一定挂得上，
+    // 也可能挂的是 fiber 但没有 view）。逐个试，命中即用。
+    var allEls = document.querySelectorAll('button, div, svg');
+    for (var ei = 0; ei < allEls.length && !gameView; ei++) {
+      var el = allEls[ei];
+      var fk = null;
+      for (var kk in el) {
+        if (kk.indexOf('__reactFiber') === 0) { fk = kk; break; }
+      }
+      if (!fk) continue;
+
+      var f = el[fk];
+      var depth = 0;
+      while (f && depth < 25) {
+        var ms = f.memoizedState;
+        if (ms && typeof ms === 'object' && ms.memoizedState && ms.memoizedState.view) {
+          gameView = ms.memoizedState.view;
+          break;
+        }
+        f = f.return; depth++;
+      }
+    }
+  } catch (e) { gameView = null; }
+
+  out.usedGameState = false;
+  if (gameView) {
+    var names = ['lumber', 'brick', 'wool', 'grain', 'ore'];
+
+    if (gameView.bankData && gameView.bankData.resources) {
+      var br = gameView.bankData.resources;
+      for (var bi = 0; bi < names.length && bi < br.length; bi++) out.bank[names[bi]] = br[bi];
+      if (gameView.bankData.cards) out.bank.dev = gameView.bankData.cards.length > 4
+        ? gameView.bankData.cards.reduce(function (s, x) { return s + x; }, 0) : 0;
+      out.usedGameState = true;
+    }
+
+    // 注意：**不要**从 gameView 读自己的资源。
+    // view 是服务端下发的公共视图，里面没有「我是谁」的字段
+    // （position / seat / me 全都不存在），playerData 是全部玩家。
+    // 之前用 view.position 取下标，拿到 undefined，反而把手牌覆盖成 0。
+    // 手牌继续用 DOM 文本读（那套是准的）。
+
+    if (typeof gameView.robber === 'number') out.robber = gameView.robber;
+    if (typeof gameView.lastDice === 'number') out.lastDice = gameView.lastDice;
+    if (typeof gameView.state === 'number') out.gameStateCode = gameView.state;
+  }
+
+  // ---------- 交易能力 ----------
+  // 帮助原文：「银行基础比例为 4:1；拥有普通港口时为 3:1，拥有对应资源港口时该资源为 2:1」。
+  // 也就是说手里不足 4 张同种资源时，点「交易」根本不会有反应 ——
+  // 之前 AI 反复点交易、页面毫无变化，就是因为没算这个。
+  out.tradeRatio = 4;             // 保守按基础比例；有港口时实际更低
+  out.tradableResources = [];     // 现在能拿来换的资源
+  Object.keys(out.resources).forEach(function (k) {
+    if (out.resources[k] >= out.tradeRatio) out.tradableResources.push(k);
+  });
+  out.canTradeNow = out.tradableResources.length > 0;
 
   // ---------- 已建实体 ----------
   // <g id="vill0"> 内部是 <use>，其 getBoundingClientRect 可能为 0，
@@ -255,6 +346,34 @@
       cy: r.top + r.height / 2
     });
   });
+
+  // 强盗实际所在地块（下标指向 tileInfo）。
+  //
+  // 坑：#rob 是 <defs> 里的模板（宽高 0，x/y 是模板坐标），量它得到假坐标。
+  // 真实实例是 <use xlink:href="#rob">，必须按这个找，
+  // 然后用「强盗中心落在哪个地块矩形内」判定。
+  var robRect = null;
+  [].slice.call(document.querySelectorAll('svg use')).forEach(function (u) {
+    if (robRect) return;
+    var h = u.getAttribute('href') || u.getAttribute('xlink:href') || '';
+    if (h !== '#rob') return;
+    var rr = u.getBoundingClientRect();
+    if (rr.width > 2 && rr.height > 2)
+      robRect = { cx: rr.left + rr.width / 2, cy: rr.top + rr.height / 2 };
+  });
+
+  if (robRect) {
+    var tileEls = [].slice.call(document.querySelectorAll('svg g[id^="tr"]'));
+    for (var ti = 0; ti < tileEls.length; ti++) {
+      var tr = tileEls[ti].getBoundingClientRect();
+      if (tr.width < 4) continue;
+      if (robRect.cx >= tr.left && robRect.cx <= tr.right &&
+          robRect.cy >= tr.top && robRect.cy <= tr.bottom) {
+        out.robber = ti;
+        break;
+      }
+    }
+  }
 
   // 顶点周围（半径内）有哪些地块
   function tilesNear(x, y) {
