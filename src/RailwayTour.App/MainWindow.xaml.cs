@@ -901,6 +901,32 @@ public partial class MainWindow : Window
                 OnUsage);
         }
 
+        // ---------- 牛头王：另一套规则，动作是点手牌 ----------
+        if (_profile.Kind == GameKind.Nimmt)
+        {
+            var nimmtOptions = new NimmtBotOptions
+            {
+                RoomId = RoomIdBox.Text.Trim(),
+                Model = model,
+                Nickname = nickname,
+                Seat = 0,
+                ActionDelayMs = _settings.ActionDelayMs,
+                PollIntervalMs = _settings.PollIntervalMs,
+                ReplayDirectory = dir,
+                ActorKind = kind,
+                PlayerCount = PlayerCountCombo.SelectedItem is int npc ? npc : 0,
+                DeckMode = DeckCombo.SelectedItem as string
+            };
+
+            return new NimmtBot(
+                nimmtOptions,
+                (script, ct) => slot.Browser.ExecuteAsync(script, ct),
+                LogAsync,
+                ai: new AiClient(ledger) { OnUsage = OnUsage },
+                ledger,
+                OnUsage);
+        }
+
         // ---------- 铁路环游 ----------
         var options = new BotOptions
         {

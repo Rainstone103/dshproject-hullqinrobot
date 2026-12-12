@@ -308,6 +308,7 @@
   // ---------- 阶段判定 ----------
   var hasBoard = !!document.querySelector('svg#svg');
   var inRoom = /\/ktd\/[^\/?#]+/.test(location.pathname);
+  var mySeatOccupied = out.seats.some(function (s) { return s.isMe; });
 
   if (!inRoom) {
     out.phase = 'Home';
@@ -319,6 +320,11 @@
     out.phase = 'Playing';
   } else if (hasBoard) {
     out.phase = 'Playing';
+  } else if (mySeatOccupied) {
+    // 已坐下但还没发牌 → 等开局。
+    // 之前只判「可加入座位 / 昵称框」，坐下后两者都消失，
+    // 阶段变成 Unknown，房主就永远不会点开始。
+    out.phase = 'Waiting';
   } else if (out.joinableSeats.length > 0 || out.nicknameInput) {
     out.phase = 'Waiting';
   } else {

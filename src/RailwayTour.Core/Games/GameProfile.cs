@@ -3,12 +3,14 @@ namespace RailwayTour.Core.Games;
 /// <summary>支持的游戏模式。</summary>
 public enum GameKind
 {
-    /// <summary>卡坦岛（尚未实现，仅占位）。</summary>
+    /// <summary>卡坦岛。</summary>
     Catan = 0,
     /// <summary>铁路环游 · 经典（美国版）。</summary>
     RailwayUs,
     /// <summary>铁路环游 · 欧洲版。</summary>
-    RailwayEu
+    RailwayEu,
+    /// <summary>牛头王（6 nimmt! / Take 5）。</summary>
+    Nimmt
 }
 
 /// <summary>一个游戏模式的元数据：地址、牌组选项、是否已实现。</summary>
@@ -97,7 +99,24 @@ public sealed class GameProfile
         DeckOptions = new[] { "欧洲基础版", "欧洲扩展", "大欧洲", "欧洲大都市" }
     };
 
-    public static IReadOnlyList<GameProfile> All { get; } = new[] { RailwayUs, RailwayEu, Catan };
+    public static readonly GameProfile Nimmt = new()
+    {
+        Kind = GameKind.Nimmt,
+        DisplayName = "牛头王",
+        BaseUrl = "https://game.hullqin.cn/ntw",
+        // 牌库模式与放牌模式，名字与页面上的选项文字一致
+        DeckOptions = new[]
+        {
+            "用104张全牌【经典】",
+            "用人数×10+4张牌",
+            "用人数×10+4张牌且轮流选牌"
+        },
+        Implemented = true,
+        Note = "牛头王：每人暗选一张牌同时翻开，按大小接龙，接到第 6 张要吃下整行。",
+        PlayerCounts = new[] { 2, 3, 4, 5, 6, 7, 8, 9, 10 }
+    };
+
+    public static IReadOnlyList<GameProfile> All { get; } = new[] { RailwayUs, RailwayEu, Catan, Nimmt };
 
     public static GameProfile FromKind(GameKind kind) =>
         All.FirstOrDefault(p => p.Kind == kind) ?? RailwayUs;
@@ -105,5 +124,6 @@ public sealed class GameProfile
     public static GameProfile FromVariant(string? variant) =>
         string.Equals(variant, "eu", StringComparison.OrdinalIgnoreCase) ? RailwayEu
         : string.Equals(variant, "ktd", StringComparison.OrdinalIgnoreCase) ? Catan
+        : string.Equals(variant, "ntw", StringComparison.OrdinalIgnoreCase) ? Nimmt
         : RailwayUs;
 }

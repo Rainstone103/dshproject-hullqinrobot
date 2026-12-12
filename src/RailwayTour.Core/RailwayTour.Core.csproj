@@ -12,5 +12,6 @@
   <ItemGroup>
     <EmbeddedResource Include="Automation\ProbeScript.js" />
     <EmbeddedResource Include="Automation\CatanProbe.js" />
+    <EmbeddedResource Include="Automation\NimmtProbe.js" />
   </ItemGroup>
 </Project>

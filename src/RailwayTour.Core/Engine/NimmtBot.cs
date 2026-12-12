@@ -1,0 +1,371 @@
+using System.Text.Json;
+using RailwayTour.Core.Ai;
+using RailwayTour.Core.Automation;
+using RailwayTour.Core.Models;
+using RailwayTour.Core.Settings;
+using RailwayTour.Core.Usage;
+
+namespace RailwayTour.Core.Engine;
+
+/// <summary>牛头王机器人的配置。</summary>
+public sealed class NimmtBotOptions
+{
+    public required string RoomId { get; init; }
+    public required ApiEndpoint Model { get; init; }
+    public required string Nickname { get; init; }
+    /// <summary>期望座位（0 = 自动挑第一个空位）。</summary>
+    public int Seat { get; init; }
+    public int ActionDelayMs { get; init; } = 900;
+    public int PollIntervalMs { get; init; } = 1200;
+    public string ReplayDirectory { get; init; } = string.Empty;
+    public string ActorKind { get; init; } = "AI";
+    /// <summary>房主开局时设置人数（0 = 不改）。</summary>
+    public int PlayerCount { get; init; }
+    /// <summary>房主开局时设置牌库模式（空 = 不改）。</summary>
+    public string? DeckMode { get; init; }
+}
+
+/// <summary>
+/// 牛头王的一个座位：读页面 → 决策 → 点手牌。
+///
+/// 与卡坦岛最大的不同：几乎没有地图交互，动作就是「点一张手牌」，
+/// 所以不需要真实鼠标坐标，直接点 DOM 元素即可。
+/// </summary>
+public sealed class NimmtBot : IGameBot
+{
+    private readonly NimmtBotOptions _options;
+    private readonly Func<string, CancellationToken, Task<string>> _exec;
+    private readonly Func<string, Task> _log;
+    private readonly AiClient? _ai;
+
+    private readonly List<string> _history = new();
+    private bool _joined;
+    private NimmtSnapshot? _lastSnapshot;
+    private string? _lastWaitingLog;
+    private string? _lastActionKey;
+
+    public NimmtBot(
+        NimmtBotOptions options,
+        Func<string, CancellationToken, Task<string>> exec,
+        Func<string, Task> log,
+        AiClient? ai = null,
+        UsageLedger? ledger = null,
+        Action<UsageRecord>? onUsage = null)
+    {
+        _options = options;
+        _exec = exec;
+        _log = log;
+        _ai = ai ?? (ledger != null || onUsage != null ? new AiClient(ledger) { OnUsage = onUsage } : null);
+    }
+
+    public string Nickname => _options.Nickname;
+    public bool IsBusy { get; private set; }
+    public bool Stopped { get; private set; }
+
+    public void Stop() => Stopped = true;
+
+    public void SaveReplay() { }
+
+    public BotStatus? LastStatus => _lastSnapshot == null ? null : new BotStatus
+    {
+        MySeat = _lastSnapshot.MySeat,
+        PhaseText = _lastSnapshot.Phase switch
+        {
+            "Home" => "主页",
+            "Waiting" => "等待开局",
+            "Playing" => $"第{_lastSnapshot.Round}轮 · 手牌{_lastSnapshot.Hand.Count}",
+            "RoundEnd" => "本轮结束",
+            "Finished" => "已结束",
+            _ => "运行中"
+        },
+        IsMyTurn = _lastSnapshot.CanChoose,
+        Score = _lastSnapshot.MyBulls,
+        OccupiedSeats = _lastSnapshot.Seats.Count(s => s.Occupied),
+        IsOwner = _lastSnapshot.IsOwner,
+        Finished = _lastSnapshot.Phase == "Finished"
+    };
+
+    public async Task<bool> TickAsync(CancellationToken ct)
+    {
+        if (Stopped || IsBusy) return false;
+        IsBusy = true;
+        try
+        {
+            return await TickCoreAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    private async Task<bool> TickCoreAsync(CancellationToken ct)
+    {
+        var probe = await ProbeAsync(ct);
+        if (probe == null)
+        {
+            await Task.Delay(_options.PollIntervalMs, ct);
+            return false;
+        }
+
+        _lastSnapshot = probe.ToSnapshot();
+
+        // ---------- 进房间 ----------
+        if (probe.Phase == "Home" || string.IsNullOrEmpty(probe.RoomId))
+        {
+            await _exec(NimmtScripts.EnterRoom(_options.RoomId), ct);
+            await _log($"[{_options.Nickname}] 进入房间 {_options.RoomId}");
+            await Task.Delay(2500, ct);
+            return true;
+        }
+
+        // ---------- 入座 ----------
+        if (!_joined && probe.MySeat == 0)
+        {
+            await _exec(NimmtScripts.SetNickname(_options.Nickname), ct);
+
+            var seat = _options.Seat > 0 ? _options.Seat : probe.JoinableSeats.FirstOrDefault();
+            if (seat > 0)
+            {
+                var raw = await _exec(NimmtScripts.SitDown(seat), ct);
+                await _log($"[{_options.Nickname}] 入座 {seat}: {ResultText(raw)}");
+                if (IsOk(raw)) _joined = true;
+            }
+            await Task.Delay(_options.PollIntervalMs, ct);
+            return true;
+        }
+
+        // ---------- 房主配置 + 开局 ----------
+        if (probe.IsOwner && probe.Phase == "Waiting")
+        {
+            return await OwnerSetupAsync(probe, ct);
+        }
+
+        // ---------- 游戏进行中 ----------
+        if (probe.Phase == "Playing")
+        {
+            return await PlayAsync(probe, ct);
+        }
+
+        await Task.Delay(_options.PollIntervalMs, ct);
+        return false;
+    }
+
+    private async Task<bool> OwnerSetupAsync(NimmtProbeResult probe, CancellationToken ct)
+    {
+        var cfgRaw = await _exec(NimmtScripts.ReadConfig(), ct);
+        var curPlayers = ParseIntField(cfgRaw, "players");
+        var occupied = probe.Seats.Count(s => s.Occupied);
+
+        // 人数
+        if (_options.PlayerCount > 0 && curPlayers != _options.PlayerCount)
+        {
+            var raw = await _exec(NimmtScripts.SetPlayerCount(_options.PlayerCount), ct);
+            await _log($"[{_options.Nickname}] 人数设为 {_options.PlayerCount}（当前 {curPlayers}）: {ResultText(raw)}");
+            await Task.Delay(900, ct);
+            return true;
+        }
+
+        // 牌库模式
+        if (!string.IsNullOrEmpty(_options.DeckMode))
+        {
+            var curDeck = ParseStringField(cfgRaw, "deck");
+            if (!string.Equals(curDeck, _options.DeckMode, StringComparison.Ordinal))
+            {
+                var raw = await _exec(NimmtScripts.SetDeckMode(_options.DeckMode), ct);
+                await _log($"[{_options.Nickname}] 牌库模式设为 {_options.DeckMode}: {ResultText(raw)}");
+                await Task.Delay(900, ct);
+                return true;
+            }
+        }
+
+        // 人数够了才开局
+        var need = _options.PlayerCount > 0 ? _options.PlayerCount : curPlayers;
+        if (need > 0 && occupied < need)
+        {
+            var key = $"wait:{occupied}/{need}";
+            if (_lastWaitingLog != key)
+            {
+                _lastWaitingLog = key;
+                await _log($"[{_options.Nickname}] 等待玩家：已坐 {occupied}/{need} 人（纯 AI 就再加 AI）");
+            }
+            await Task.Delay(_options.PollIntervalMs, ct);
+            return false;
+        }
+
+        // 同一状态下别反复点开始
+        if (_lastWaitingLog == "start-failed")
+        {
+            await Task.Delay(_options.PollIntervalMs, ct);
+            return false;
+        }
+
+        var start = await _exec(NimmtScripts.StartGame(), ct);
+        await _log($"[{_options.Nickname}] 开始游戏（{occupied}/{need} 人）: {ResultText(start)}");
+        if (IsOk(start)) _lastWaitingLog = null;
+        else _lastWaitingLog = "start-failed";
+
+        await Task.Delay(2500, ct);
+        return true;
+    }
+
+    private async Task<bool> PlayAsync(NimmtProbeResult probe, CancellationToken ct)
+    {
+        // 需要吃行
+        if (probe.MustTakeRow)
+        {
+            var action = await DecideAsync(probe.ToSnapshot(), ct);
+            if (action == null) return false;
+
+            await _log($"[{_options.Nickname}] 决策 → {action}");
+            var raw = await _exec(NimmtScripts.TakeRow(action.RowIndex), ct);
+            await _log($"[{_options.Nickname}] 吃行 {action.RowIndex + 1}: {ResultText(raw)}");
+            await Task.Delay(_options.ActionDelayMs, ct);
+            return true;
+        }
+
+        // 还没到选牌时机
+        if (!probe.CanChoose)
+        {
+            await Task.Delay(_options.PollIntervalMs, ct);
+            return false;
+        }
+
+        var snap = probe.ToSnapshot();
+
+        // 已经选中了某张牌 → 说明上一步点牌成功、但没点出牌按钮。
+        // 直接把「出 N」点掉，不要重新选（重选会取消选中）。
+        if (probe.SelectedCard > 0)
+        {
+            var confirm = await _exec(NimmtScripts.ConfirmChosen(), ct);
+            await _log($"[{_options.Nickname}] 确认出牌 {probe.SelectedCard}: {ResultText(confirm)}");
+            await Task.Delay(_options.ActionDelayMs, ct);
+            return true;
+        }
+
+        // 防重复：同一轮同一手牌不要连点
+        var key = $"r{snap.Round}:h{string.Join(",", snap.Hand)}";
+        if (_lastActionKey == key)
+        {
+            await Task.Delay(_options.PollIntervalMs, ct);
+            return false;
+        }
+
+        var act = await DecideAsync(snap, ct);
+        if (act == null)
+        {
+            await Task.Delay(_options.PollIntervalMs, ct);
+            return false;
+        }
+
+        await _log($"[{_options.Nickname}] 决策 → {act}");
+        _lastActionKey = key;
+
+        var res = await _exec(NimmtScripts.ChooseCard(act.Card), ct);
+        await _log($"[{_options.Nickname}] 出牌 {act.Card}: {ResultText(res)}");
+
+        _history.Add($"第{snap.Round}轮 出 {act.Card}");
+        if (_history.Count > 40) _history.RemoveRange(0, 20);
+
+        await Task.Delay(_options.ActionDelayMs, ct);
+        return true;
+    }
+
+    private async Task<NimmtAction?> DecideAsync(NimmtSnapshot snap, CancellationToken ct)
+    {
+        // 本地算法
+        if (LocalBrain.IsLocal(_options.Model) || _ai == null)
+            return NimmtBrain.Decide(snap);
+
+        try
+        {
+            var prompt = NimmtPromptBuilder.BuildUserPrompt(snap, _history);
+            var reply = await _ai.ChatAsync(_options.Model, NimmtPromptBuilder.SystemPrompt, prompt, ct, "牛头王决策");
+            var act = NimmtPromptBuilder.Parse(reply.Content);
+
+            if (act != null)
+            {
+                // 校验：必须是自己手里的牌
+                if (act.Op == "ChooseCard" && !snap.Hand.Contains(act.Card))
+                {
+                    await _log($"[{_options.Nickname}] 模型给的牌 {act.Card} 不在手里，改用本地算法");
+                    return NimmtBrain.Decide(snap);
+                }
+                return act;
+            }
+
+            await _log($"[{_options.Nickname}] 模型输出无法解析，改用本地算法");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await _log($"[{_options.Nickname}] 模型调用失败：{ex.Message}，改用本地算法");
+        }
+
+        return NimmtBrain.Decide(snap);
+    }
+
+    private async Task<NimmtProbeResult?> ProbeAsync(CancellationToken ct)
+    {
+        var raw = await _exec(NimmtProbe.ProbeScript, ct);
+        var parsed = NimmtProbeResult.Parse(raw);
+        if (parsed == null)
+            await _log($"[{_options.Nickname}] 探测返回无法解析: {Trim(raw, 160)}");
+        return parsed;
+    }
+
+    // ---------------------------------------------------------------- 小工具
+
+    private static bool IsOk(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            return doc.RootElement.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    private static string ResultText(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "（空）";
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.TryGetProperty("msg", out var m)) return m.GetString() ?? raw;
+        }
+        catch (JsonException) { /* 原样返回 */ }
+        return Trim(raw, 120);
+    }
+
+    private static string Trim(string? s, int n) =>
+        string.IsNullOrEmpty(s) ? "" : (s.Length <= n ? s : s[..n] + "…");
+
+    private static int ParseIntField(string? json, string field)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return 0;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty(field, out var v) && v.TryGetInt32(out var n)) return n;
+        }
+        catch (JsonException) { }
+        return 0;
+    }
+
+    private static string ParseStringField(string? json, string field)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return string.Empty;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty(field, out var v)) return v.GetString() ?? string.Empty;
+        }
+        catch (JsonException) { }
+        return string.Empty;
+    }
+}
