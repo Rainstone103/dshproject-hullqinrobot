@@ -808,43 +808,109 @@ public partial class MainWindow : Window
     {
         if (!_running) { Log("请先开始"); return; }
 
-        var owner = FindOwnerSlot();
-        if (owner == null) { Log("没有找到房主窗口"); return; }
-
         var players = PlayerCountCombo.SelectedItem is int n ? n : 0;
         var deck = DeckCombo.SelectedItem as string;
-        var raw = await owner.Browser.ExecuteAsync(ActionScripts.ConfigureGame(players, deck));
-        Log($"[{owner.DisplayName}] 应用配置: {raw}");
+
+        // 同 HostStartClick：不猜房主，轮询所有窗口，谁有配置面板就谁点
+        var candidates = _slots.Where(s => s.Browser.IsReady)
+            .OrderByDescending(s => s.Bot?.LastStatus?.IsOwner == true)
+            .ToList();
+        if (candidates.Count == 0) { Log("没有可用的浏览器窗口"); return; }
+
+        foreach (var slot in candidates)
+        {
+            try
+            {
+                var raw = await slot.Browser.ExecuteAsync(ActionScripts.ConfigureGame(players, deck));
+                if (IsOkRaw(raw)) { Log($"[{slot.DisplayName}] 应用配置: {raw}"); return; }
+            }
+            catch { /* 换下一个窗口 */ }
+        }
+        Log("⚠ 没有窗口能应用配置（房主可能还没进房间，或本局已开始）");
     }
 
     private async void HostStartClick(object sender, RoutedEventArgs e)
     {
         if (!_running) { Log("请先开始"); return; }
 
-        var owner = FindOwnerSlot();
-        if (owner == null) { Log("没有找到房主窗口"); return; }
-
         var want = PlayerCountCombo.SelectedItem is int n ? n : 0;
-        var occupied = owner.Bot?.LastStatus?.OccupiedSeats ?? 0;
-        if (want > 0 && occupied < want)
-            Log($"⚠ 当前只有 {occupied} 人坐下，目标是 {want} 人；等其他人（含异地玩家）进来再开始。");
-
         var deck = DeckCombo.SelectedItem as string;
-        var raw = await owner.Browser.ExecuteAsync(ActionScripts.StartGame(want, deck));
-        Log($"[{owner.DisplayName}] 开始游戏: {raw}");
+
+        // 房主不一定是我们以为的那个窗口：
+        // 入座顺序、谁先创建房间都会变，卡坦岛的探测也不带 IsOwner。
+        // 所以不去猜「谁是房主」，而是把所有窗口轮一遍，
+        // 谁那儿真有「开始游戏」按钮就点谁。都没找到才提示。
+        var candidates = _slots.Where(s => s.Browser.IsReady).ToList();
+        if (candidates.Count == 0) { Log("没有可用的浏览器窗口"); return; }
+
+        // 房主优先排前面，少点几次
+        candidates = candidates
+            .OrderByDescending(s => s.Bot?.LastStatus?.IsOwner == true)
+            .ToList();
+
+        var tried = new List<string>();
+        foreach (var slot in candidates)
+        {
+            try
+            {
+                var raw = await slot.Browser.ExecuteAsync(ActionScripts.StartGame(want, deck));
+                if (IsOkRaw(raw))
+                {
+                    Log($"[{slot.DisplayName}] 开始游戏: {raw}");
+                    return;
+                }
+                tried.Add(slot.DisplayName);
+            }
+            catch (Exception ex)
+            {
+                tried.Add($"{slot.DisplayName}({ex.GetBaseException().Message})");
+            }
+        }
+
+        // 一个都没点上：说清原因，别只丢一句「找不到」
+        var occupied = candidates.Max(s => s.Bot?.LastStatus?.OccupiedSeats ?? 0);
+        if (want > 0 && occupied < want)
+            Log($"⚠ 没有窗口能开始：当前只有 {occupied} 人坐下，目标是 {want} 人；等其他人（含异地玩家）进来再开始。");
+        else
+            Log($"⚠ 轮询 {candidates.Count} 个窗口都没有「开始游戏」按钮（{string.Join("、", tried)}）；房主可能还没进房间，或本局已开始。");
     }
 
-    private BrowserSlot? FindOwnerSlot() =>
-        _slots.FirstOrDefault(s => s.Browser.IsReady && s.Bot?.LastStatus?.IsOwner == true)
-        ?? _slots.FirstOrDefault(s => s.Browser.IsReady);
+    /// <summary>粗略判断脚本返回的 JSON 是否 ok:true。</summary>
+    private static bool IsOkRaw(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        try
+        {
+            var json = RailwayTour.Core.Automation.ProbeJson.Unwrap(raw);
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            return doc.RootElement.TryGetProperty("ok", out var ok)
+                   && ok.ValueKind == System.Text.Json.JsonValueKind.True;
+        }
+        catch
+        {
+            return raw.Contains("\"ok\":true", StringComparison.Ordinal)
+                || raw.Contains("\"ok\": true", StringComparison.Ordinal);
+        }
+    }
 
     private async void EndGameClick(object sender, RoutedEventArgs e)
     {
-        var owner = FindOwnerSlot();
-        if (owner == null) { Log("没有可用的浏览器窗口"); return; }
+        // 同上：不猜房主，轮询所有窗口，谁有「结束游戏」就点谁
+        var candidates = _slots.Where(s => s.Browser.IsReady)
+            .OrderByDescending(s => s.Bot?.LastStatus?.IsOwner == true)
+            .ToList();
+        if (candidates.Count == 0) { Log("没有可用的浏览器窗口"); return; }
 
-        var raw = await owner.Browser.ExecuteAsync(ActionScripts.EndGame());
-        Log($"[{owner.DisplayName}] 结束游戏: {raw}");
+        foreach (var slot in candidates)
+        {
+            try
+            {
+                var raw = await slot.Browser.ExecuteAsync(ActionScripts.EndGame());
+                if (IsOkRaw(raw)) { Log($"[{slot.DisplayName}] 结束游戏: {raw}"); return; }
+            }
+            catch { /* 换下一个窗口 */ }
+        }
+        Log("⚠ 没有窗口能结束游戏（可能已结束，或当前窗口不是房主）");
     }
 
     // ------------------------------------------------------------ 循环
