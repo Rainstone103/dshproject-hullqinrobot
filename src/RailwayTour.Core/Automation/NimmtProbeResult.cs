@@ -28,6 +28,8 @@ public sealed class NimmtProbeResult
     [JsonPropertyName("round")] public int Round { get; set; }
     [JsonPropertyName("canChoose")] public bool CanChoose { get; set; }
     [JsonPropertyName("mustTakeRow")] public bool MustTakeRow { get; set; }
+    /// <summary>页面上可选的「收第N行（X🐮）」按钮文字。非空即表示正在等我收行。</summary>
+    [JsonPropertyName("takeRowOptions")] public List<string> TakeRowOptions { get; set; } = new();
     [JsonPropertyName("availableActions")] public List<string> AvailableActions { get; set; } = new();
     [JsonPropertyName("myBulls")] public int MyBulls { get; set; }
     /// <summary>已经选中的牌（0 = 没选）。</summary>

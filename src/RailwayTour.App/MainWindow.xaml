@@ -340,6 +340,8 @@
                                        FontWeight="Bold" Foreground="{DynamicResource AccentBrush}"/>
                             <TextBlock x:Name="UsageBreakdownText" Foreground="{DynamicResource MutedBrush}"
                                        FontSize="12" Margin="0,6,0,0"/>
+                            <TextBlock x:Name="PricingSourceText" Text="计价：官方价格表"
+                                       Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="0,4,0,0"/>
                             <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
                                 <Button Content="刷新" Style="{StaticResource PillButton}" Click="RefreshUsageClick"/>
                                 <Button Content="清零" Style="{StaticResource PillButton}" Click="ClearUsageClick"/>

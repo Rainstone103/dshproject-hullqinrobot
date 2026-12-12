@@ -247,6 +247,18 @@ public static class NimmtScripts
         return done(true, '没有确认框');
         """);
 
+    /// <summary>
+    /// 本轮结束、计分展示阶段 → 点「下一轮」继续。
+    /// 不处理这个阶段 Bot 会一直空转（曾经卡在这里，日志只剩循环心跳）。
+    /// </summary>
+    public static string NextRound() => Wrap("""
+        var b = btnExact('下一轮');
+        if(!b) return done(false, '找不到「下一轮」按钮');
+        if(isDisabled(b)) return done(false, '「下一轮」不可用');
+        realClick(b);
+        return done(true, '已点下一轮');
+        """);
+
     /// <summary>结束整局（危险操作，只在明确需要时调用）。</summary>
     public static string EndGame() => Wrap("""
         var b = btnExact('结束游戏');

@@ -684,12 +684,24 @@ public partial class MainWindow : Window
         Log($"[AI{index + 1}] 已加入 · 模型 {slot.SelectedModel?.Name ?? "未选"}");
     }
 
-    /// <summary>给新窗口挑一个模型：优先还没人用的，都用了就轮着来。</summary>
+    /// <summary>
+    /// 给新窗口挑模型：优先用用户在「模型」下拉框里选的那个。
+    ///
+    /// 之前的做法是「挑第一个还没人用的」，结果用户明明选了 deepseek，
+    /// 新 AI 却拿了本地算法 —— 选模型等于白选。
+    /// 现在：用户选过就用用户的；没选过才退回「没人用的 → 轮流」。
+    /// </summary>
     private ApiEndpoint? PickModelForNewSlot()
     {
         var models = _settings.ModelPool;
         if (models.Count == 0) return null;
 
+        // 1. 用户在下拉框里明确选的模型
+        var preferred = PlayerModelCombo.SelectedItem as ApiEndpoint
+                        ?? models.FirstOrDefault(m => m.Id == _settings.PlayerModelId);
+        if (preferred != null) return preferred;
+
+        // 2. 没人用过的最优先
         var used = _slots.Select(s => s.SelectedModel?.Id).Where(id => id != null).ToHashSet();
         return models.FirstOrDefault(m => !used.Contains(m.Id)) ?? models[_slots.Count % models.Count];
     }
@@ -966,36 +978,66 @@ public partial class MainWindow : Window
             OnUsage);
     }
 
+    /// <summary>推进一个 Bot 并刷新它的状态显示。</summary>
+    private async Task TickSlotAsync(BrowserSlot slot, CancellationToken ct)
+    {
+        if (slot.Bot == null || ct.IsCancellationRequested) return;
+
+        try
+        {
+            await slot.Bot.TickAsync(ct);
+            var st = slot.Bot.LastStatus;
+            if (st == null) return;
+
+            await Dispatcher.InvokeAsync(() =>
+            {
+                slot.Seat = st.MySeat;
+                slot.Status = st.PhaseText;
+                if (slot.Role == BotRole.Player) UpdateSeatPanel();
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            // 正常停止
+        }
+        catch (Exception ex)
+        {
+            await Dispatcher.InvokeAsync(() => Log($"[{slot.DisplayName}] 异常: {ex.GetBaseException().Message}"));
+        }
+    }
+
     private async Task LoopAsync(CancellationToken ct)
     {
         var tick = 0;
         while (!ct.IsCancellationRequested)
         {
             tick++;
-            foreach (var slot in _slots.ToList())
-            {
-                if (ct.IsCancellationRequested) break;
-                if (slot.Bot == null) continue;
 
-                try
+            // 牛头王是「所有人同时暗选出牌」，AI 之间没有先后依赖。
+            // 串行跑会让一个 AI 白等另一个（每次多花好几秒），
+            // 所以这一模式并发推进所有 Bot。
+            var parallel = _profile.Kind == GameKind.Nimmt;
+
+            if (parallel)
+            {
+                var tasks = _slots.ToList()
+                    .Where(s => s.Bot != null)
+                    .Select(slot => TickSlotAsync(slot, ct))
+                    .ToList();
+
+                if (tasks.Count > 0)
                 {
-                    await slot.Bot.TickAsync(ct);
-                    var st = slot.Bot.LastStatus;
-                    await Dispatcher.InvokeAsync(() =>
-                    {
-                        if (st == null) return;
-                        slot.Seat = st.MySeat;
-                        slot.Status = st.PhaseText;
-                        if (slot.Role == BotRole.Player) UpdateSeatPanel();
-                    });
+                    try { await Task.WhenAll(tasks); }
+                    catch (OperationCanceledException) { break; }
                 }
-                catch (OperationCanceledException)
+            }
+            else
+            {
+                foreach (var slot in _slots.ToList())
                 {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    await Dispatcher.InvokeAsync(() => Log($"[{slot.DisplayName}] 异常: {ex.GetBaseException().Message}"));
+                    if (ct.IsCancellationRequested) break;
+                    if (slot.Bot == null) continue;
+                    await TickSlotAsync(slot, ct);
                 }
             }
 
@@ -1220,6 +1262,14 @@ public partial class MainWindow : Window
             UsageTotalText.Text = "还没有调用记录";
             UsageBreakdownText.Text = "对局开始后，每次 AI 调用都会在这里累计 token 与花费。";
             UsageList.ItemsSource = null;
+
+            // 即使还没调用，也把计价状态显示出来
+            var models = _slots.Select(s => s.SelectedModel)
+                .Where(m => m != null && !string.IsNullOrWhiteSpace(m.Model))
+                .Select(m => m!.Model).Distinct().ToList();
+            PricingSourceText.Text = models.Count == 0
+                ? "计价：未选模型"
+                : "计价：" + string.Join("；", models.Select(m => $"{m} → {OfficialPricing.Describe(m)}"));
             return;
         }
 
@@ -1232,6 +1282,26 @@ public partial class MainWindow : Window
             $"{_ledger.TotalCalls} 次调用 · 输入 {_ledger.TotalPromptTokens:N0} tok · " +
             $"输出 {_ledger.TotalCompletionTokens:N0} tok · " +
             $"合计 {_ledger.TotalPromptTokens + _ledger.TotalCompletionTokens:N0} tok";
+
+        // 计价来源：官方价格表命中就写清楚单价，查不到就明说暂未支持
+        var usedModels = _slots
+            .Select(s => s.SelectedModel)
+            .Where(m => m != null && !string.IsNullOrWhiteSpace(m.Model))
+            .Select(m => m!.Model)
+            .Distinct()
+            .ToList();
+
+        if (usedModels.Count == 0)
+        {
+            PricingSourceText.Text = "计价：未选模型";
+        }
+        else
+        {
+            var parts = usedModels.Select(m => $"{m} → {OfficialPricing.Describe(m)}").ToList();
+            var anyUnsupported = usedModels.Any(m => !OfficialPricing.IsSupported(m));
+            PricingSourceText.Text = "计价：" + string.Join("；", parts)
+                + (anyUnsupported ? $"（{OfficialPricing.UnsupportedText}）" : "");
+        }
 
         // 每个窗口一行，各自模型与花费
         var rows = _slots.Select(s => new UsageRow

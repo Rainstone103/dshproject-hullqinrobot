@@ -89,7 +89,8 @@ public sealed class ApiEndpoint
         ApiKey = string.Empty;   // 不把明文写进文件
     }
 
-    public string Model { get; set; } = "deepseek-chat";
+    /// <summary>模型 id（如 deepseek-flash）。空 = 还没选，不计价。</summary>
+    public string Model { get; set; } = string.Empty;
 
     public ThinkingLevel Thinking { get; set; } = ThinkingLevel.None;
 
@@ -117,19 +118,45 @@ public sealed class ApiEndpoint
     /// <summary>计价币种：cny = ¥，usd = $。</summary>
     public string PriceCurrency { get; set; } = "cny";
 
-    /// <summary>转成计价对象。</summary>
-    public Usage.ModelPricing ToPricing() => new()
+    /// <summary>
+    /// 转成计价对象。
+    ///
+    /// 优先用**官方价格表**（<see cref="OfficialPricing"/>），这样模型价格变了不用改设置。
+    /// 官方表里查不到时才回退到手填单价；手填也空着就按 0 计（不计费），
+    /// 界面上会显示「暂未支持该模型计价器」。
+    /// </summary>
+    public Usage.ModelPricing ToPricing()
     {
-        InputPerMillion = PriceInputPerMillion,
-        OutputPerMillion = PriceOutputPerMillion,
-        CachedInputPerMillion = PriceCachedInputPerMillion,
-        Currency = string.Equals(PriceCurrency, "usd", StringComparison.OrdinalIgnoreCase)
-            ? Usage.Currency.Usd
-            : Usage.Currency.Cny
-    };
+        var official = OfficialPricing.Lookup(Model);
+        if (official != null)
+        {
+            return new Usage.ModelPricing
+            {
+                InputPerMillion = official.InputPerMillion,
+                OutputPerMillion = official.OutputPerMillion,
+                CachedInputPerMillion = official.CachedInputPerMillion,
+                Currency = string.Equals(official.Currency, "usd", StringComparison.OrdinalIgnoreCase)
+                    ? Usage.Currency.Usd
+                    : Usage.Currency.Cny
+            };
+        }
 
-    /// <summary>是否配置了计价（全为 0 则不计费）。</summary>
-    public bool HasPricing => PriceInputPerMillion > 0 || PriceOutputPerMillion > 0;
+        return new Usage.ModelPricing
+        {
+            InputPerMillion = PriceInputPerMillion,
+            OutputPerMillion = PriceOutputPerMillion,
+            CachedInputPerMillion = PriceCachedInputPerMillion,
+            Currency = string.Equals(PriceCurrency, "usd", StringComparison.OrdinalIgnoreCase)
+                ? Usage.Currency.Usd
+                : Usage.Currency.Cny
+        };
+    }
+
+    /// <summary>是否配置了计价（官方表命中，或手填了单价）。</summary>
+    public bool HasPricing => OfficialPricing.IsSupported(Model) || PriceInputPerMillion > 0 || PriceOutputPerMillion > 0;
+
+    /// <summary>计价说明：有官方价格就写清楚，没有就说暂未支持。</summary>
+    public string PricingText => OfficialPricing.Describe(Model);
 
     public ApiEndpoint Clone() => (ApiEndpoint)MemberwiseClone();
 

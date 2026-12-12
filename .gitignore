@@ -16,6 +16,17 @@ coverage*.xml
 _probe/
 *.log
 
+# ⚠️ 密钥与本地配置：绝对不能提交
+#    设置文件里存着 API Key（Windows DPAPI 加密后的密文也在里面）
+settings.json
+*.settings.json
+appsettings*.json
+secrets.json
+*.key
+*.api.key
+.env
+.env.*
+
 # 生成物：图标原始大图（ico 已入库，原图不必）
 src/RailwayTour.App/Assets/icon-raw.png
 

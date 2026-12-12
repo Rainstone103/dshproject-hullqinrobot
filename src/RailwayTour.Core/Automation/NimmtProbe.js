@@ -200,30 +200,38 @@
   }
   out.canChoose = !!chooseBtn && !isDisabled(chooseBtn) && out.hand.length > 0;
 
-  // 需要吃行：手牌全都小于所有行尾（或某行满了且我没法放）
-  out.mustTakeRow = false;
-  if (out.rows.length > 0 && out.hand.length > 0) {
-    var minLast = Math.min.apply(null, out.rows.map(function (r) { return r.last || 999; }));
-    var allFull = out.rows.every(function (r) { return r.room <= 0; });
-    if (allFull) out.mustTakeRow = true;
-    else {
-      // 手里每一张都接不上任何行（都比最小行尾还小）
-      var anyFits = out.hand.some(function (c) { return c > minLast; });
-      if (!anyFits) out.mustTakeRow = true;
-    }
+  // ---------- 是否正在等我选择收走一行 ----------
+  // 唯一可靠判据：页面上真的出现了「收第N行（X🐮）」按钮。
+  //
+  // 之前用手牌推演（「所有手牌都接不上」）判断，但那只在**出牌前**成立。
+  // 一旦牌已经打出去、页面进入待收行状态，手牌里还有别的牌能接上，
+  // 推演结果就是 false，Bot 于是傻等 —— 而页面其实在等它点「收第N行」。
+  var takeRowBtns = [];
+  for (var ti = 0; ti < btns().length; ti++) {
+    var tt = txt(btns()[ti]);
+    if (/^收第\d+行/.test(tt)) takeRowBtns.push(tt);
   }
+  out.takeRowOptions = takeRowBtns;
+  out.mustTakeRow = takeRowBtns.length > 0;
 
   // ---------- 阶段 ----------
   var hasBoard = document.querySelectorAll('[id^="ntw-slot-"]').length > 0;
   var inRoom = !!out.roomId;
   var mySeatOccupied = out.seats.some(function (s) { return s.isMe; });
 
+  // 唯一可靠的结算判据：页面上真的有「下一轮」按钮。
+  // 之前用「手牌为空 + 有牌桌」判断，会在「我刚出完牌、等别人」时误判成结算，
+  // 于是去点根本不存在的「下一轮」，日志刷「找不到下一轮按钮」。
+  var hasNextRoundBtn = !!btnExact('下一轮');
+
   if (!inRoom) {
     out.phase = 'Home';
-  } else if (hasBoard && out.hand.length > 0) {
-    out.phase = 'Playing';
-  } else if (hasBoard && out.hand.length === 0 && out.rows.length > 0) {
+  } else if (hasNextRoundBtn) {
     out.phase = 'RoundEnd';
+  } else if (hasBoard) {
+    // 有牌桌且没有「下一轮」按钮 → 对局进行中。
+    // 手牌可能暂时为空（刚出完、还没发新牌），这仍然属于 Playing。
+    out.phase = 'Playing';
   } else if (mySeatOccupied) {
     // 已经坐下了但还没发牌 → 在房间里等开局。
     // 之前这里只判「有可加入座位 / 有昵称框」，

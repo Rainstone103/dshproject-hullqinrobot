@@ -25,10 +25,11 @@ public static class NimmtPromptBuilder
         - 实在要吃，挑牛头最少的那一行。
         - 注意哪一行快满了：你放第 5 张不吃，但下一个接的人会吃。
 
-        只输出 JSON，不要解释，不要 markdown 代码块：
-        {"op":"ChooseCard","card":数字,"reasoning":"一句话中文理由"}
-        或者需要吃行时：
-        {"op":"TakeRow","row":行号从0开始,"reasoning":"一句话中文理由"}
+        ⚠️ 极其重要：
+        - **不要写任何推理过程、解释或思考文字。**
+        - 你的整条回复必须只有一行 JSON，别的什么都不能有。
+        - 正确示范：{"op":"ChooseCard","card":42,"reasoning":"差值最小"}
+        - 需要吃行时：{"op":"TakeRow","row":0,"reasoning":"牛头最少"}
         """;
 
     public static string BuildUserPrompt(NimmtSnapshot snap, IReadOnlyList<string>? history = null)
@@ -100,21 +101,46 @@ public static class NimmtPromptBuilder
         return $"{card}：接第 {target.Index + 1} 行（行尾 {target.Last}，差 {gap}，放后 {target.Cards.Count + 1}/5）";
     }
 
-    /// <summary>把模型返回的 JSON 解析成动作。</summary>
+    /// <summary>
+    /// 把模型返回的内容解析成动作。
+    ///
+    /// 现实情况：即使提示词说了「只输出 JSON」，推理模型仍会先写一大段思考，
+    /// 有时 JSON 出现在思考中间，有时末尾才出现。
+    /// 所以这里要**扫描全文找第一个合法 JSON 对象**，而不是要求整条回复就是 JSON。
+    /// </summary>
     public static NimmtAction? Parse(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return null;
 
-        var s = raw.Trim();
-        var i = s.IndexOf('{');
-        var j = s.LastIndexOf('}');
-        if (i < 0 || j <= i) return null;
-        s = s[i..(j + 1)];
+        // 从每个 '{' 起尝试解析，返回第一个能解析出动作的
+        for (var start = raw.IndexOf('{'); start >= 0; start = raw.IndexOf('{', start + 1))
+        {
+            var action = TryParseFrom(raw, start);
+            if (action != null) return action;
+        }
 
+        return null;
+    }
+
+    private static NimmtAction? TryParseFrom(string raw, int start)
+    {
+        // 逐个 '}' 回退尝试，找到最短的合法 JSON 片段
+        for (var end = raw.IndexOf('}', start); end > start; end = raw.IndexOf('}', end + 1))
+        {
+            var slice = raw[start..(end + 1)];
+            var act = TryParseObject(slice);
+            if (act != null) return act;
+        }
+        return null;
+    }
+
+    private static NimmtAction? TryParseObject(string json)
+    {
         try
         {
-            using var doc = System.Text.Json.JsonDocument.Parse(s);
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
             var root = doc.RootElement;
+            if (root.ValueKind != System.Text.Json.JsonValueKind.Object) return null;
 
             var op = root.TryGetProperty("op", out var o) ? (o.GetString() ?? "") : "";
             var reasoning = root.TryGetProperty("reasoning", out var rr) ? (rr.GetString() ?? "") : "";

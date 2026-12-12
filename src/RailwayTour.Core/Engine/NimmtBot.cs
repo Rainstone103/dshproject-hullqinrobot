@@ -145,6 +145,25 @@ public sealed class NimmtBot : IGameBot
             return await OwnerSetupAsync(probe, ct);
         }
 
+        // ---------- 本轮结束、计分展示 → 点「下一轮」 ----------
+        // 这个阶段页面只显示结算，没有任何手牌。不点「下一轮」就会一直空转。
+        if (probe.Phase == "RoundEnd")
+        {
+            var key = $"roundend:{probe.Round}";
+            if (_lastActionKey == key)
+            {
+                await Task.Delay(_options.PollIntervalMs, ct);
+                return false;
+            }
+
+            var raw = await _exec(NimmtScripts.NextRound(), ct);
+            await _log($"[{_options.Nickname}] 第 {probe.Round} 轮结束 → 下一轮: {ResultText(raw)}");
+            if (IsOk(raw)) _lastActionKey = key;
+
+            await Task.Delay(2000, ct);
+            return true;
+        }
+
         // ---------- 游戏进行中 ----------
         if (probe.Phase == "Playing")
         {
@@ -224,8 +243,13 @@ public sealed class NimmtBot : IGameBot
         // 之前直接点行容器无效；也不能在没出牌时就去点收行按钮。
         if (probe.MustTakeRow)
         {
-            var optsRaw = await _exec(NimmtScripts.TakeRowOptions(), ct);
-            var optCount = ParseIntField(optsRaw, "count");
+            // 探测已经把可选项读出来了，直接用，省一次脚本往返
+            var optCount = probe.TakeRowOptions.Count;
+            if (optCount == 0)
+            {
+                var optsRaw = await _exec(NimmtScripts.TakeRowOptions(), ct);
+                optCount = ParseIntField(optsRaw, "count");
+            }
 
             if (optCount > 0)
             {
@@ -374,7 +398,7 @@ public sealed class NimmtBot : IGameBot
                 return act;
             }
 
-            await _log($"[{_options.Nickname}] 模型输出无法解析，改用本地算法");
+            await _log($"[{_options.Nickname}] 模型输出无法解析，改用本地算法。原文: {Trim(reply.Content, 200)}");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

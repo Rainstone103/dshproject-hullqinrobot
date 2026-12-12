@@ -264,8 +264,13 @@ public class NimmtTests
     [Fact]
     public void SystemPromptForbidsProse()
     {
-        Assert.Contains("只输出 JSON", NimmtPromptBuilder.SystemPrompt);
+        // 模型经常把推理过程写进 content 而不输出 JSON（踩过：
+        // 日志刷「模型输出无法解析」，整段都是英文思考）。
+        // 提示词必须强硬禁止，并给出正确示范。
+        Assert.Contains("不要写任何推理过程", NimmtPromptBuilder.SystemPrompt);
+        Assert.Contains("只有一行 JSON", NimmtPromptBuilder.SystemPrompt);
         Assert.Contains("ChooseCard", NimmtPromptBuilder.SystemPrompt);
+        Assert.Contains("TakeRow", NimmtPromptBuilder.SystemPrompt);
     }
 
     // ------------------------------------------------------------ 脚本安全
@@ -621,6 +626,123 @@ public class NimmtTests
         // 探测端也不能切在 emoji 中间
         Assert.Contains("safeSlice(statusLine", NimmtProbe.ProbeScript);
         Assert.Contains("0xD800", NimmtProbe.ProbeScript);
+    }
+
+    [Fact]
+    public void RoundEndHasNextRoundButton()
+    {
+        // 本轮结束、计分展示阶段只有「下一轮」按钮。
+        // Bot 没有这个分支就会一直空转（踩过：日志只剩循环心跳）。
+        var s = NimmtScripts.NextRound();
+
+        Assert.Contains("下一轮", s);
+        Assert.Contains("btnExact", s);
+    }
+
+    [Fact]
+    public void NextRoundDoesNotConfuseEndGame()
+    {
+        // 「下一轮」和「结束游戏」必须严格区分
+        var s = NimmtScripts.NextRound();
+        Assert.DoesNotContain("结束", s);
+    }
+
+    [Fact]
+    public void ProbeDetectsRoundEnd()
+    {
+        // 关键教训：不能用「手牌为空」判断结算 —— 我刚出完牌、等别人时手牌也是空的，
+        // 会被误判成结算，然后去点不存在的「下一轮」，日志刷「找不到下一轮按钮」。
+        // 唯一可靠判据是页面上真的有「下一轮」按钮。
+        var s = NimmtProbe.ProbeScript;
+        Assert.Contains("RoundEnd", s);
+        Assert.Contains("hasNextRoundBtn", s);
+        Assert.Contains("下一轮", s);
+    }
+
+    [Fact]
+    public void ParsesJsonBuriedInReasoning()
+    {
+        // 推理模型经常先写一大段思考再给 JSON，甚至 JSON 夹在中间。
+        // 必须能扫出来，否则就是「模型输出无法解析」。
+        var raw = """
+        We need answer only JSON. Let me analyze the rows and hand.
+        The best move seems {"op":"ChooseCard","card":42,"reasoning":"差值最小"} because it is safe.
+        But wait, there are more considerations after this point.
+        """;
+
+        var act = NimmtPromptBuilder.Parse(raw);
+
+        Assert.NotNull(act);
+        Assert.Equal("ChooseCard", act!.Op);
+        Assert.Equal(42, act.Card);
+    }
+
+    [Fact]
+    public void ParsesTakeRowBuriedInText()
+    {
+        var raw = """
+        Hmm, all my cards are smaller than every row end.
+        So {"op":"TakeRow","row":2,"reasoning":"牛头最少"} is the answer.
+        """;
+
+        var act = NimmtPromptBuilder.Parse(raw);
+
+        Assert.NotNull(act);
+        Assert.Equal("TakeRow", act!.Op);
+        Assert.Equal(2, act.RowIndex);
+    }
+
+    [Fact]
+    public void IgnoresInvalidJsonAndKeepsScanning()
+    {
+        // 前面有坏 JSON，后面有好的 → 应该用后面那个
+        var raw = """ {"foo":1} then {"op":"ChooseCard","card":7} """;
+
+        var act = NimmtPromptBuilder.Parse(raw);
+
+        Assert.NotNull(act);
+        Assert.Equal(7, act!.Card);
+    }
+
+    [Fact]
+    public void ReturnsNullWhenNoValidJsonAtAll()
+    {
+        Assert.Null(NimmtPromptBuilder.Parse("I refuse to answer in JSON."));
+        Assert.Null(NimmtPromptBuilder.Parse("{\"op\":\"ChooseCard\",\"card\":999}"));
+    }
+
+    [Fact]
+    public void MustTakeRowIsDrivenByRealButtons()
+    {
+        // 关键教训：不能用手牌推演判断「是否在等我收行」。
+        // 牌已经打出去、页面在等收行时，手牌里还有能接上的牌，推演结果会是 false，
+        // Bot 于是傻等（踩过：截图里页面明明显示「等待其选择收走一行」但 Bot 不动）。
+        // 唯一可靠判据是页面上真有「收第N行」按钮。
+        var s = NimmtProbe.ProbeScript;
+
+        Assert.Contains("takeRowOptions", s);
+        Assert.Contains("收第", s);
+        Assert.Contains("out.mustTakeRow = takeRowBtns.length > 0", s);
+    }
+
+    [Fact]
+    public void ProbeResultCarriesTakeRowOptions()
+    {
+        var json = """
+        {
+          "phase": "Playing",
+          "mustTakeRow": true,
+          "takeRowOptions": ["收第1行（1🐮）", "收第2行（1🐮）"],
+          "hand": [15, 18]
+        }
+        """;
+
+        var p = NimmtProbeResult.Parse(json);
+
+        Assert.NotNull(p);
+        Assert.True(p!.MustTakeRow);
+        Assert.Equal(2, p.TakeRowOptions.Count);
+        Assert.Contains("收第1行", p.TakeRowOptions[0]);
     }
 
     // ------------------------------------------------------------ 探测解析
