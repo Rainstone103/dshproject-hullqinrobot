@@ -215,15 +215,52 @@ public sealed class NimmtBot : IGameBot
 
     private async Task<bool> PlayAsync(NimmtProbeResult probe, CancellationToken ct)
     {
-        // 需要吃行
+        var snap = probe.ToSnapshot();
+
+        // ---------- 吃行阶段 ----------
+        // 牌放不进任何行时，真实流程是两步：
+        //   ① 仍然要选一张牌打出去（点牌 → 点「出 N」）
+        //   ② 出完之后页面才出现「收第1行（6🐮）」按钮，再点它
+        // 之前直接点行容器无效；也不能在没出牌时就去点收行按钮。
         if (probe.MustTakeRow)
         {
-            var action = await DecideAsync(probe.ToSnapshot(), ct);
-            if (action == null) return false;
+            var optsRaw = await _exec(NimmtScripts.TakeRowOptions(), ct);
+            var optCount = ParseIntField(optsRaw, "count");
 
-            await _log($"[{_options.Nickname}] 决策 → {action}");
-            var raw = await _exec(NimmtScripts.TakeRow(action.RowIndex), ct);
-            await _log($"[{_options.Nickname}] 吃行 {action.RowIndex + 1}: {ResultText(raw)}");
+            if (optCount > 0)
+            {
+                var row = NimmtBrain.CheapestRowIndex(snap, optCount);
+                await _log($"[{_options.Nickname}] 选择收走第 {row + 1} 行（共 {optCount} 个选项）");
+                var raw = await _exec(NimmtScripts.TakeRow(row), ct);
+                await _log($"[{_options.Nickname}] 收行: {ResultText(raw)}");
+                await Task.Delay(_options.ActionDelayMs, ct);
+                return true;
+            }
+
+            // 还没有「收第N行」按钮 → 先出一张牌（挑最小的）
+            if (!probe.CanChoose)
+            {
+                await Task.Delay(_options.PollIntervalMs, ct);
+                return false;
+            }
+            if (probe.SelectedCard > 0)
+            {
+                var confirm = await _exec(NimmtScripts.ConfirmChosen(), ct);
+                await _log($"[{_options.Nickname}] 确认出牌 {probe.SelectedCard}: {ResultText(confirm)}");
+                await Task.Delay(_options.ActionDelayMs, ct);
+                return true;
+            }
+
+            var forced = NimmtBrain.SmallestLegalCard(snap);
+            if (forced == null)
+            {
+                await Task.Delay(_options.PollIntervalMs, ct);
+                return false;
+            }
+
+            await _log($"[{_options.Nickname}] 接不上任何行，先出最小的 {forced.Value}，随后收行");
+            var forcedRaw = await _exec(NimmtScripts.ChooseCard(forced.Value), ct);
+            await _log($"[{_options.Nickname}] 出牌 {forced.Value}: {ResultText(forcedRaw)}");
             await Task.Delay(_options.ActionDelayMs, ct);
             return true;
         }
@@ -235,8 +272,6 @@ public sealed class NimmtBot : IGameBot
             return false;
         }
 
-        var snap = probe.ToSnapshot();
-
         // 已经选中了某张牌 → 说明上一步点牌成功、但没点出牌按钮。
         // 直接把「出 N」点掉，不要重新选（重选会取消选中）。
         if (probe.SelectedCard > 0)
@@ -247,7 +282,9 @@ public sealed class NimmtBot : IGameBot
             return true;
         }
 
-        // 防重复：同一轮同一手牌不要连点
+        // 防重复：同一轮同一手牌不要连点。
+        // 注意这里只**判断**、不赋值 —— 只有动作真的成功后才记录，
+        // 否则一次失败就会把 key 钉死，手牌不变就永远卡住（死机就是这么来的）。
         var key = $"r{snap.Round}:h{string.Join(",", snap.Hand)}";
         if (_lastActionKey == key)
         {
@@ -263,17 +300,56 @@ public sealed class NimmtBot : IGameBot
         }
 
         await _log($"[{_options.Nickname}] 决策 → {act}");
-        _lastActionKey = key;
+
+        // 决策给的是吃行，但当前没有收行按钮 → 不能拿去出牌（Card 会是 0）。
+        // 改成先出最小的一张，下一轮再收行。
+        if (act.Op == "TakeRow")
+        {
+            var forced = NimmtBrain.SmallestLegalCard(snap);
+            if (forced == null)
+            {
+                await Task.Delay(_options.PollIntervalMs, ct);
+                return false;
+            }
+            await _log($"[{_options.Nickname}] 暂无收行按钮，先出最小的 {forced.Value}");
+            var fr = await _exec(NimmtScripts.ChooseCard(forced.Value), ct);
+            await _log($"[{_options.Nickname}] 出牌 {forced.Value}: {ResultText(fr)}");
+            await Task.Delay(_options.ActionDelayMs, ct);
+            return true;
+        }
+
+        // 兜底：牌必须在手里。本地算法不会出错，但模型可能给出非法值。
+        if (!snap.Hand.Contains(act.Card))
+        {
+            var fallback = NimmtBrain.Decide(snap);
+            if (fallback == null || fallback.Op != "ChooseCard" || !snap.Hand.Contains(fallback.Card))
+            {
+                await Task.Delay(_options.PollIntervalMs, ct);
+                return false;
+            }
+            await _log($"[{_options.Nickname}] 决策的牌 {act.Card} 不在手里，改用本地算法 → {fallback}");
+            act = fallback;
+        }
 
         var res = await _exec(NimmtScripts.ChooseCard(act.Card), ct);
         await _log($"[{_options.Nickname}] 出牌 {act.Card}: {ResultText(res)}");
 
-        _history.Add($"第{snap.Round}轮 出 {act.Card}");
-        if (_history.Count > 40) _history.RemoveRange(0, 20);
+        // 只有出牌成功才记录，避免失败后被去重逻辑永久挡住
+        if (IsOk(res))
+        {
+            _lastActionKey = key;
+            _history.Add($"第{snap.Round}轮 出 {act.Card}");
+            if (_history.Count > 40) _history.RemoveRange(0, 20);
+        }
+        else
+        {
+            _lastActionKey = null;
+        }
 
         await Task.Delay(_options.ActionDelayMs, ct);
         return true;
     }
+
 
     private async Task<NimmtAction?> DecideAsync(NimmtSnapshot snap, CancellationToken ct)
     {

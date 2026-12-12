@@ -37,6 +37,27 @@ public static class NimmtBrain
             var pick = PickCard(snap);
             if (pick == null) return null;
 
+            // 最后一道保险：选出来的牌必须在手里，且是合法牌面。
+            // （曾经出现过 Card=0 被送到页面上点「手牌里没有 0」）
+            if (!snap.Hand.Contains(pick.Value.Card) ||
+                pick.Value.Card < NimmtCard.Min ||
+                pick.Value.Card > NimmtCard.Max)
+            {
+                var safe = snap.Hand
+                    .Where(c => c >= NimmtCard.Min && c <= NimmtCard.Max)
+                    .OrderBy(c => c)
+                    .Cast<int?>()
+                    .FirstOrDefault();
+                if (safe == null) return null;
+
+                return new NimmtAction
+                {
+                    Op = "ChooseCard",
+                    Card = safe.Value,
+                    Reasoning = $"本地算法：兜底出最小牌 {safe.Value}"
+                };
+            }
+
             return new NimmtAction
             {
                 Op = "ChooseCard",
@@ -122,6 +143,32 @@ public static class NimmtBrain
         }
 
         return best;
+    }
+
+    /// <summary>
+    /// 手里最小的合法牌。用于「必须吃行、但页面还没给收行按钮」时先出一张。
+    /// 返回 null 表示手里没有合法牌。
+    /// </summary>
+    public static int? SmallestLegalCard(NimmtSnapshot snap)
+    {
+        foreach (var c in snap.Hand.OrderBy(c => c))
+            if (NimmtCard.IsValid(c)) return c;
+        return null;
+    }
+
+    /// <summary>
+    /// 挑牛头最少的一行收走。行数不够时夹到 [0, optCount)。
+    /// 收行下标必须落在页面实际给出的按钮数量内，否则点不到。
+    /// </summary>
+    public static int CheapestRowIndex(NimmtSnapshot snap, int optCount)
+    {
+        if (optCount <= 0) return 0;
+
+        var rows = snap.Rows.Where(r => r.Last > 0).ToList();
+        if (rows.Count == 0) return 0;
+
+        var best = rows.OrderBy(r => r.Bulls).ThenBy(r => r.Cards.Count).First();
+        return best.Index >= 0 && best.Index < optCount ? best.Index : 0;
     }
 
     private static NimmtRow? PickCheapestRow(NimmtSnapshot snap)

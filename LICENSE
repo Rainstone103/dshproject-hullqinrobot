@@ -1,0 +1,39 @@
+MIT License
+
+Copyright (c) 2025 Yamgchenghu
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+Additional notice / 附加声明:
+
+This project is an independent implementation and does NOT reuse, copy, or
+reference any source code from hullqin or game.hullqin.cn. It is not affiliated
+with, authorized by, or endorsed by hullqin in any way. No reverse engineering,
+decompilation, or protocol tampering was performed; all interaction happens
+through publicly visible web page DOM, equivalent to normal human clicking.
+
+本项目为独立实现，未复用、复制或引用 hullqin / game.hullqin.cn 的任何源代码，
+与其官方无任何隶属、授权或背书关系。未进行反编译、逆向或协议篡改，
+全部交互均通过公开可见的网页 DOM 完成，等价于真人的正常点击操作。
+
+本软件仅供学习研究使用。因滥用本软件（包括但不限于高频操作、多开、
+长时间挂机）导致的账号封禁、IP 限制、服务中断或任何其他后果，
+均由使用人自行承担，作者不承担任何责任。

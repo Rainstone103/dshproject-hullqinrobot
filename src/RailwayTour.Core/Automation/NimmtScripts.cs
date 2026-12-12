@@ -206,15 +206,35 @@ public static class NimmtScripts
         return done(true, '已点选一张牌打出');
         """);
 
-    /// <summary>需要吃行时，点某一行（0 起）。</summary>
+    /// <summary>
+    /// 需要吃行时，选第 N 行（0 起）。
+    ///
+    /// 实测流程：牌放不进任何行时，**必须先出牌**，
+    /// 页面之后才会出现「收第1行（6🐮）」这种专用按钮。
+    /// 直接点行容器是无效的（曾经卡在这里反复点同一行）。
+    /// </summary>
     public static string TakeRow(int rowIndex) => Wrap($$"""
-        var want = {{rowIndex}};
-        // 吃行时页面一般会让点行本身，或弹一个确认
-        var slots = document.querySelectorAll('[id^="ntw-slot-' + want + '-"]');
-        if(!slots.length) return done(false, '找不到第 ' + (want+1) + ' 行');
-        var el = slots[0].parentElement || slots[0];
-        realClick(el);
-        return done(true, '已点击第 ' + (want+1) + ' 行');
+        var want = {{rowIndex + 1}};
+        // 按钮文字形如「收第3行（1🐮）」
+        var re = new RegExp('^收第' + want + '行');
+        for(var i=0;i<btns().length;i++){
+          var t = txt(btns()[i]);
+          if(!re.test(t)) continue;
+          if(isDisabled(btns()[i])) return done(false, '收行按钮不可用: ' + t);
+          realClick(btns()[i]);
+          return done(true, '已点 ' + t);
+        }
+        return done(false, '找不到「收第' + want + '行」按钮');
+        """);
+
+    /// <summary>列出当前可选的「收第N行」按钮（用于确认是否已进入吃行阶段）。</summary>
+    public static string TakeRowOptions() => Wrap("""
+        var out = [];
+        for(var i=0;i<btns().length;i++){
+          var t = txt(btns()[i]);
+          if(/^收第\d+行/.test(t)) out.push(t);
+        }
+        return JSON.stringify({ok:true, count:out.length, options:out});
         """);
 
     /// <summary>点掉可能的确认框。</summary>

@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace RailwayTour.Core.Models;
 
 /// <summary>
@@ -14,6 +16,9 @@ public static class NimmtCard
 {
     public const int Min = 1;
     public const int Max = 104;
+
+    /// <summary>是不是合法牌面（1..104）。</summary>
+    public static bool IsValid(int card) => card >= Min && card <= Max;
 
     /// <summary>牌面牛头数。</summary>
     public static int Bulls(int card)
@@ -36,13 +41,21 @@ public sealed class NimmtRow
     public int Index { get; set; }
     public List<int> Cards { get; set; } = new();
 
+    // 下面三个是从 Cards 算出来的只读属性。
+    // 必须标 [JsonIgnore]：探测脚本返回的 JSON 里也带了 last/bulls/room，
+    // 而 System.Text.Json 遇到「只读属性 + 同名 JSON 字段」会抛异常，
+    // 导致整份探测结果解析失败（表现为日志一直刷「探测返回无法解析」）。
+
     /// <summary>行尾那张（接龙只比较它）。</summary>
+    [JsonIgnore]
     public int Last => Cards.Count > 0 ? Cards[^1] : 0;
 
     /// <summary>这一行现在有多少牛头。</summary>
+    [JsonIgnore]
     public int Bulls => Cards.Sum(NimmtCard.Bulls);
 
     /// <summary>还能接几张（满 5 张时下一张就要吃）。</summary>
+    [JsonIgnore]
     public int Room => Math.Max(0, 5 - Cards.Count);
 
     /// <summary>再放一张会不会吃下整行。</summary>
@@ -66,7 +79,8 @@ public sealed class NimmtSnapshot
 
     public List<NimmtSeat> Seats { get; set; } = new();
     public List<int> JoinableSeats { get; set; } = new();
-    public string NicknameInput { get; set; } = string.Empty;
+    /// <summary>昵称输入框是否还在（布尔，不是选择器字符串）。</summary>
+    public bool NicknameInput { get; set; }
 
     /// <summary>我的 10 张手牌（可能少于 10，随轮次减少）。</summary>
     public List<int> Hand { get; set; } = new();

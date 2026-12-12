@@ -66,12 +66,16 @@ public sealed class CatanProbeResult
     {
         if (string.IsNullOrWhiteSpace(json)) return null;
 
+        // 探测脚本 return JSON.stringify(...)，拿回来是转义过的字符串，先解一层
+        var s = ProbeJson.Unwrap(json);
+        if (!s.StartsWith('{')) return null;
+
         try
         {
-            using var doc = JsonDocument.Parse(json);
+            using var doc = JsonDocument.Parse(s);
             if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
 
-            var node = JsonNode.Parse(json) as JsonObject;
+            var node = JsonNode.Parse(s) as JsonObject;
             if (node == null) return null;
             NormalizeNullBools(node);
 

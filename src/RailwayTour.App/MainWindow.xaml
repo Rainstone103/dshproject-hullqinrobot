@@ -21,6 +21,11 @@
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0" Orientation="Horizontal">
                     <TextBlock Text="🎲 桌游 AI 对局台" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    <Border Background="{DynamicResource CardHighBrush}" CornerRadius="6" Padding="7,2"
+                            VerticalAlignment="Center" Margin="10,4,0,0">
+                        <TextBlock x:Name="VersionText" Text="v1.3.1" FontSize="12"
+                                   Foreground="{DynamicResource MutedBrush}"/>
+                    </Border>
                     <TextBlock Text="hullqin 网页版 · 玩家 + 多个 AI 同桌" Foreground="{DynamicResource MutedBrush}"
                                FontSize="13" VerticalAlignment="Center" Margin="14,4,0,0"/>
                 </StackPanel>

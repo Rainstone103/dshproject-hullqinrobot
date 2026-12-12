@@ -340,6 +340,289 @@ public class NimmtTests
         Assert.Contains("mySeatOccupied", s);
     }
 
+    [Fact]
+    public void ParsesProbeJsonWithComputedRowFields()
+    {
+        // 探测脚本返回的 rows 里带了 last/bulls/room，
+        // 而 NimmtRow 里这三个是只读计算属性。
+        // 没标 [JsonIgnore] 时 System.Text.Json 会抛异常，
+        // 整份探测结果解析失败 → 日志每轮刷「探测返回无法解析」（踩过）。
+        var json = """
+        {
+          "game": "ntw",
+          "roomId": "h5c3k5",
+          "phase": "Playing",
+          "mySeat": 1,
+          "isOwner": true,
+          "round": 1,
+          "hand": [1, 13],
+          "rows": [
+            { "index": 0, "cards": [7], "last": 7, "bulls": 1, "room": 4 },
+            { "index": 1, "cards": [12], "last": 12, "bulls": 1, "room": 4 },
+            { "index": 2, "cards": [25], "last": 25, "bulls": 2, "room": 4 },
+            { "index": 3, "cards": [37], "last": 37, "bulls": 1, "room": 4 }
+          ],
+          "seats": [
+            { "seat": 1, "occupied": true, "isMe": true, "isOwner": true, "bulls": 0 },
+            { "seat": 2, "occupied": true, "isMe": false, "isOwner": false, "bulls": 0 }
+          ],
+          "joinableSeats": [],
+          "chosenCount": 0,
+          "playerCount": 2,
+          "canChoose": true,
+          "mustTakeRow": false,
+          "availableActions": ["ChooseCard"],
+          "myBulls": 0,
+          "selectedCard": 0
+        }
+        """;
+
+        var p = NimmtProbeResult.Parse(json);
+
+        Assert.NotNull(p);
+        Assert.Equal("Playing", p!.Phase);
+        Assert.Equal(4, p.Rows.Count);
+        Assert.Equal(2, p.Hand.Count);
+
+        // 计算属性必须仍然正确（值来自 cards，而不是 JSON 里的同名字段）
+        Assert.Equal(7, p.Rows[0].Last);
+        Assert.Equal(1, p.Rows[0].Bulls);
+        Assert.Equal(4, p.Rows[0].Room);
+        Assert.Equal(25, p.Rows[2].Last);
+        Assert.Equal(2, p.Rows[2].Bulls);
+    }
+
+    [Fact]
+    public void RowComputedPropsIgnoreJsonInput()
+    {
+        // 即使 JSON 里的 last 和 cards 不一致，也应以 cards 为准
+        var json = """
+        {
+          "phase": "Playing",
+          "rows": [ { "index": 0, "cards": [10, 20, 30], "last": 999, "bulls": 999, "room": 999 } ]
+        }
+        """;
+
+        var p = NimmtProbeResult.Parse(json);
+
+        Assert.NotNull(p);
+        Assert.Equal(30, p!.Rows[0].Last);
+        Assert.Equal(9, p.Rows[0].Bulls);    // 10(3) + 20(3) + 30(3) = 9
+        Assert.Equal(2, p.Rows[0].Room);     // 5 - 3
+    }
+
+    [Fact]
+    public void TakeRowUsesDedicatedButtonNotRowContainer()
+    {
+        // 牌放不进任何行时，页面会给出「收第3行（1🐮）」这种按钮。
+        // 点行容器是无效的（曾经卡在这里反复点同一行）。
+        var s = NimmtScripts.TakeRow(2);
+
+        Assert.Contains("收第", s);
+        Assert.Contains("收第' + want + '行", s);
+        // 不应该去点 slot 容器
+        Assert.DoesNotContain("ntw-slot-", s);
+    }
+
+    [Fact]
+    public void TakeRowOptionsListsButtons()
+    {
+        var s = NimmtScripts.TakeRowOptions();
+        Assert.Contains("收第", s);
+        Assert.Contains("options", s);
+    }
+
+    [Fact]
+    public void ParsesEscapedProbeString()
+    {
+        // WebView2 把 `return JSON.stringify(...)` 的结果当字符串交回来，
+        // 引号被转义成 \"。不先解转义就永远解析失败（踩过，日志刷了几百行）。
+        var escaped = "{\\\"game\\\":\\\"ntw\\\",\\\"roomId\\\":\\\"abc\\\",\\\"phase\\\":\\\"Playing\\\",\\\"hand\\\":[3,9],\\\"rows\\\":[{\\\"index\\\":0,\\\"cards\\\":[7]}]}";
+
+        var p = NimmtProbeResult.Parse(escaped);
+
+        Assert.NotNull(p);
+        Assert.Equal("abc", p!.RoomId);
+        Assert.Equal(2, p.Hand.Count);
+        Assert.Equal(7, p.Rows[0].Last);
+    }
+
+    [Fact]
+    public void UnwrapHandlesBothEscapedForms()
+    {
+        // 裸转义
+        var bare = "{\\\"a\\\":1}";
+        Assert.Equal("{\"a\":1}", ProbeJson.Unwrap(bare));
+
+        // 整体带引号的字符串
+        var quoted = "\"{\\\"a\\\":1}\"";
+        Assert.Equal("{\"a\":1}", ProbeJson.Unwrap(quoted));
+
+        // 本来就干净
+        Assert.Equal("{\"a\":1}", ProbeJson.Unwrap("{\"a\":1}"));
+
+        // 空
+        Assert.Equal("", ProbeJson.Unwrap(null));
+    }
+
+    [Fact]
+    public void CatanParseAlsoHandlesEscaped()
+    {
+        var escaped = "{\\\"phase\\\":\\\"Playing\\\",\\\"mySeat\\\":1,\\\"hand\\\":[]}";
+        var p = CatanProbeResult.Parse(escaped);
+        Assert.NotNull(p);
+        Assert.Equal("Playing", p!.Phase);
+    }
+
+    [Fact]
+    public void ProbeNeverEmitsQuotedSelectorAsValue()
+    {
+        // 曾经把 CSS 选择器当值返回：
+        //   "nicknameInput": "input[placeholder=\"新的名字\"]"
+        // 内层 \" 提前闭合了 JSON 字符串，整份探测结果解析失败，
+        // 日志刷了几百行「探测返回无法解析」。只允许返回布尔值。
+        var s = NimmtProbe.ProbeScript;
+
+        Assert.DoesNotContain("input[placeholder=\\\"新的名字\\\"]'", s);
+        Assert.Contains("nicknameInput: false", s);
+        Assert.Contains("out.nicknameInput = !!", s);
+    }
+
+    [Fact]
+    public void RealProbePayloadParses()
+    {
+        // 真实探测输出（内嵌），必须能解析
+        var p = NimmtProbeResult.Parse(RealProbe.Json);
+
+        Assert.NotNull(p);
+        Assert.Equal("ntw", p!.Game);
+        Assert.Equal("Waiting", p.Phase);
+        Assert.False(p.NicknameInput);   // 现在是布尔
+    }
+
+    [Fact]
+    public void NeverPicksCardOutsideHand()
+    {
+        // 曾经出现过 Card=0 被送到页面（日志「手牌里没有 0」）
+        var hand = new List<int> { 33, 47, 88 };
+        var snap = Snap(hand, new[] { 10 }, new[] { 20 }, new[] { 60 }, new[] { 90 });
+
+        for (var i = 0; i < 50; i++)
+        {
+            var act = NimmtBrain.Decide(snap);
+            if (act == null) continue;
+            if (act.Op != "ChooseCard") continue;
+
+            Assert.Contains(act.Card, hand);
+            Assert.InRange(act.Card, NimmtCard.Min, NimmtCard.Max);
+        }
+    }
+
+    [Fact]
+    public void AllDecisionsAreValidCards()
+    {
+        // 各种手牌/行组合下都不能给出非法牌
+        var rnd = new Random(7);
+        for (var t = 0; t < 200; t++)
+        {
+            var hand = Enumerable.Range(1, 104).OrderBy(_ => rnd.Next()).Take(rnd.Next(1, 10)).ToList();
+            var rows = new List<int[]>();
+            for (var r = 0; r < 4; r++)
+                rows.Add(Enumerable.Range(1, 104).OrderBy(_ => rnd.Next()).Take(rnd.Next(1, 6)).ToArray());
+
+            var snap = Snap(hand, rows.ToArray());
+            var act = NimmtBrain.Decide(snap);
+            if (act?.Op != "ChooseCard") continue;
+
+            Assert.Contains(act.Card, hand);
+        }
+    }
+
+    [Fact]
+    public void TakeRowActionCarriesNoValidCard()
+    {
+        // NimmtAction 的 Card 默认是 0。决策给出 TakeRow 时若拿 Card 去出牌，
+        // 页面会报「手牌里没有 0」，之后手牌没变、去重 key 不变 → 永久卡死。
+        var take = new NimmtAction { Op = "TakeRow", RowIndex = 2 };
+
+        Assert.Equal(0, take.Card);
+        Assert.DoesNotContain(take.Card, new[] { 1, 2, 3 });   // 0 不是合法牌面
+        Assert.False(NimmtCard.IsValid(take.Card));
+    }
+
+    [Fact]
+    public void FallbackCardIsAlwaysLegal()
+    {
+        // Bot 在「决策是 TakeRow 但还没有收行按钮」时会挑最小牌先出。
+        // 这个挑选必须永远给出合法牌。
+        var snap = Snap(new List<int> { 3, 9, 40 }, new[] { 10 }, new[] { 20 }, new[] { 30 }, new[] { 50 });
+
+        var forced = NimmtBrain.SmallestLegalCard(snap);
+
+        Assert.Equal(3, forced);
+    }
+
+    [Fact]
+    public void SmallestLegalCardReturnsNullForEmptyHand()
+    {
+        var snap = Snap(new List<int>(), new[] { 10 });
+        Assert.Null(NimmtBrain.SmallestLegalCard(snap));
+    }
+
+    [Fact]
+    public void CheapestRowIndexStaysInRange()
+    {
+        // 收行下标必须落在页面给的按钮数量内，否则点不到
+        var snap = Snap(new List<int> { 1 }, new[] { 10 }, new[] { 55 }, new[] { 30 }, new[] { 40 });
+
+        Assert.Equal(0, NimmtBrain.CheapestRowIndex(snap, 4));
+        Assert.Equal(0, NimmtBrain.CheapestRowIndex(snap, 1));   // 只有 1 个选项时夹到 0
+        Assert.Equal(0, NimmtBrain.CheapestRowIndex(snap, 0));
+    }
+
+    [Fact]
+    public void ParsesJsonWithLoneSurrogate()
+    {
+        // 真实事故：探测脚本把 statusText 截断在 emoji 中间，
+        // 产生孤立的 \ud83d（没有配对的低位代理）。
+        // System.Text.Json 默认直接抛异常，整份探测结果作废，
+        // 日志刷满「探测返回无法解析」，AI 看起来像死机。
+        var json = """
+        {"game":"ntw","phase":"Playing","statusText":"第1轮，等待所有人暗选出牌（0/2） 行4 83 🐮 1\ud83d","hand":[1,2]}
+        """;
+
+        var p = NimmtProbeResult.Parse(json);
+
+        Assert.NotNull(p);
+        Assert.Equal("Playing", p!.Phase);
+        Assert.Equal(2, p.Hand.Count);
+        Assert.Contains("第1轮", p.StatusText);
+    }
+
+    [Fact]
+    public void FixSurrogatesReplacesOnlyLoneHalves()
+    {
+        // 孤立高位 → 替换
+        Assert.Equal("a\\ufffdb", ProbeJson.FixSurrogates("a\\ud83db"));
+
+        // 孤立低位 → 替换
+        Assert.Equal("a\\ufffdb", ProbeJson.FixSurrogates("a\\udc00b"));
+
+        // 完整代理对 → 原样保留
+        Assert.Equal("a\\ud83d\\ude00b", ProbeJson.FixSurrogates("a\\ud83d\\ude00b"));
+
+        // 没有转义 → 原样
+        Assert.Equal("普通文本", ProbeJson.FixSurrogates("普通文本"));
+    }
+
+    [Fact]
+    public void ProbeSlicesStatusTextSafely()
+    {
+        // 探测端也不能切在 emoji 中间
+        Assert.Contains("safeSlice(statusLine", NimmtProbe.ProbeScript);
+        Assert.Contains("0xD800", NimmtProbe.ProbeScript);
+    }
+
     // ------------------------------------------------------------ 探测解析
 
     [Fact]

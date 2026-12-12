@@ -16,6 +16,17 @@
 (function () {
   function norm(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
   function txt(el) { return el ? norm(el.innerText || el.textContent || '') : ''; }
+
+  // 安全截断：不要切在代理对（emoji）中间。
+  // 切出半个 emoji 会让 JSON 出现孤立 \ud83d，System.Text.Json 会拒绝整份结果。
+  function safeSlice(s, n) {
+    s = s || '';
+    if (s.length <= n) return s;
+    var end = n;
+    var code = s.charCodeAt(end - 1);
+    if (code >= 0xD800 && code <= 0xDBFF) end -= 1;   // 末尾是高位代理，退一个
+    return s.slice(0, end);
+  }
   function btns() { return [].slice.call(document.querySelectorAll('button')); }
   function btnExact(name) {
     for (var i = 0; i < btns().length; i++) if (txt(btns()[i]) === name) return btns()[i];
@@ -39,7 +50,7 @@
     statusText: '',
     seats: [],
     joinableSeats: [],
-    nicknameInput: '',
+    nicknameInput: false,
     hand: [],
     rows: [],
     played: [],
@@ -85,8 +96,10 @@
     if (seat.isMe) { out.mySeat = seat.seat; out.isOwner = seat.isOwner; out.myBulls = seat.bulls; }
   });
 
-  var ni = document.querySelector('input[placeholder="新的名字"]');
-  out.nicknameInput = ni ? 'input[placeholder="新的名字"]' : '';
+  // 只用来判断「昵称输入框还在不在」，所以返回布尔值。
+  // 千万别把 CSS 选择器当值塞进去：里面含有 \"，
+  // 会提前闭合 JSON 字符串，导致整份探测结果解析失败。
+  out.nicknameInput = !!document.querySelector('input[placeholder="新的名字"]');
 
   // ---------- 牌桌 4 行 ----------
   // div#ntw-slot-{行}-{列}
@@ -160,7 +173,9 @@
     var lm = bodyText.match(/(等待|请选择|吃下|等待房主)[^。]{0,60}/);
     if (lm) statusLine = lm[0];
   }
-  out.statusText = statusLine.slice(0, 120);
+  // 截断时不能切在 emoji 中间：切出半个代理项会让 JSON 里出现孤立的 \ud83d，
+  // System.Text.Json 直接拒绝解析，整份探测结果作废。
+  out.statusText = safeSlice(statusLine, 120);
 
   var rm = bodyText.match(/第\s*(\d+)\s*轮/);
   if (rm) out.round = parseInt(rm[1], 10);

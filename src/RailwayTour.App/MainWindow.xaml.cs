@@ -184,7 +184,20 @@ public partial class MainWindow : Window
         LoadSettings();
         SlotList.ItemsSource = _slots;
         UpdateBackendInfo();
+        ShowVersion();
         Closing += OnClosing;
+    }
+
+    /// <summary>标题栏显示版本号（取自程序集，避免和 csproj 两处不同步）。</summary>
+    private void ShowVersion()
+    {
+        var asm = typeof(MainWindow).Assembly.GetName().Version;
+        if (asm == null) return;
+
+        // 1.3.1.0 → v1.3.1（末尾的 .0 去掉）
+        var text = $"v{asm.Major}.{asm.Minor}.{asm.Build}";
+        VersionText.Text = text;
+        Title = $"桌游 AI 对局台 {text}";
     }
 
     // ------------------------------------------------------------ 设置
