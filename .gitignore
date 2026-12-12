@@ -1,0 +1,24 @@
+# 构建产物
+bin/
+obj/
+[Dd]ebug/
+[Rr]elease/
+*.user
+*.suo
+.vs/
+
+# 测试与覆盖率
+TestResults/
+*.coverage
+coverage*.xml
+
+# 本地工具与临时探测脚本（不含产品代码）
+_probe/
+*.log
+
+# 生成物：图标原始大图（ico 已入库，原图不必）
+src/RailwayTour.App/Assets/icon-raw.png
+
+# 系统
+Thumbs.db
+.DS_Store

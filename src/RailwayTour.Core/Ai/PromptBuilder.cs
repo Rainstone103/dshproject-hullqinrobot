@@ -1,0 +1,160 @@
+using System.Text;
+using RailwayTour.Core.Models;
+
+namespace RailwayTour.Core.Ai;
+
+/// <summary>把游戏快照 + 规则压成 prompt，并约束模型只输出 JSON。</summary>
+public static class PromptBuilder
+{
+    public const string SystemPrompt = """
+你是《铁路环游》(Ticket to Ride) 的顶尖玩家，正在通过网页自动化代替人类操作。
+
+【规则要点】
+- 每回合只能做一件事：拿车卡（拿 2 张）、修一条铁路、或抽车票。
+- 拿车卡：第一张可拿明牌或暗抽；明牌是火车头时本回合只能拿这 1 张；第二张只能拿明牌中的普通色（不能再拿火车头）。
+- 修铁路：支付等于节数的同色车卡，火车头可当任意色。灰路可用任意单一颜色。每回合只能修一条且必须一次修完。
+- 车票：完成任务（把自己的两座城市用车轨连起来）得分，未完成扣分。
+- 游戏在某位玩家车箱 ≤2 时进入最后一轮，之后每人再走一次结束。
+- 最长连续路线额外 +10 分（并列都加）。
+
+【输出要求】
+只输出一个 JSON 对象，不要 Markdown、不要解释文字。字段：
+{
+  "action": "TakeFaceUp" | "TakeBlind" | "DrawTickets" | "ClaimRoute" | "KeepTickets" | "Wait",
+  "color": "紫|白|蓝|黄|橙|黑|红|绿|火车头",   // 仅 TakeFaceUp 时需要
+  "routeId": 12,                                // 仅 ClaimRoute 时需要，必须是可用路线里的 id
+  "useColor": "蓝",                             // 修灰路时必须指定支付颜色
+  "ticketIds": [7, 12],                         // 仅 KeepTickets 时需要
+  "reasoning": "一句话说明为什么这么走（中文，30 字以内）"
+}
+
+【硬性约束】
+- 只能选择 availableActions 中列出的动作。
+- ClaimRoute 的路线必须出现在 claimableRoutes 中。
+- KeepTickets 的票必须来自 offeredTickets，且至少 2 张。
+- 不确定时选择 Wait，绝不要编造 id。
+""";
+
+    public static string BuildUserPrompt(GameSnapshot snap, IReadOnlyList<ChatTurn>? history = null)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("【当前局面】");
+        sb.AppendLine($"阶段: {DescribePhase(snap.Phase)}");
+        sb.AppendLine($"房间: {snap.RoomId}  轮到我: {(snap.IsMyTurn ? "是" : "否")}");
+        if (!string.IsNullOrWhiteSpace(snap.TurnText)) sb.AppendLine($"回合提示: {snap.TurnText}");
+        if (!string.IsNullOrWhiteSpace(snap.StatusText)) sb.AppendLine($"状态: {snap.StatusText}");
+        sb.AppendLine($"我的座位: {snap.MySeatNumber}  我的得分: {snap.MyScore}  剩余车箱: {snap.MyTrainCars}");
+        sb.AppendLine();
+
+        sb.AppendLine("【玩家】");
+        foreach (var s in snap.Seats)
+            sb.AppendLine($"- 座位{s.Seat}: {(s.IsMe ? "我" : string.IsNullOrEmpty(s.Emoji) ? "对手" : s.Emoji)} 车箱{s.TrainCars} 手牌{s.HandCount} 车票{s.TicketCount} 得分{s.Score}{(s.IsOwner ? " [房主]" : "")}{(s.Occupied ? "" : " [空座]")}");
+        sb.AppendLine();
+
+        sb.AppendLine("【我的手牌】");
+        sb.AppendLine(snap.Hand.Count == 0 ? "(空)" : string.Join("  ", snap.Hand.Select(h => h.ToString())));
+        sb.AppendLine();
+
+        sb.AppendLine("【明牌区】");
+        sb.AppendLine(snap.Market.Count == 0 ? "(无)" : string.Join("  ", snap.Market.Select(c => c.ToChinese())));
+        sb.AppendLine($"牌堆 {snap.DeckCount} · 弃牌 {snap.DiscardCount} · 车票堆 {snap.TicketDeckCount}");
+        sb.AppendLine();
+
+        if (snap.MyTickets.Count > 0)
+        {
+            sb.AppendLine("【我的车票】");
+            foreach (var t in snap.MyTickets) sb.AppendLine($"- id={t.Id} {t}");
+            sb.AppendLine();
+        }
+
+        if (snap.Phase == GamePhase.TicketChoice && snap.OfferedTickets.Count > 0)
+        {
+            sb.AppendLine("【待选车票 offeredTickets】");
+            foreach (var t in snap.OfferedTickets) sb.AppendLine($"- id={t.Id} {t} {(t.Selected ? "(已选)" : "")}");
+            sb.AppendLine();
+        }
+
+        var claimable = ComputeClaimable(snap);
+        sb.AppendLine("【claimableRoutes（现在能修的路线）】");
+        if (claimable.Count == 0) sb.AppendLine("(无)");
+        foreach (var r in claimable)
+            sb.AppendLine($"- id={r.Route.Id} {r.Route} 需支付 {r.PayColor.ToChinese()}×{r.Need} 得分{r.Route.Points}");
+        sb.AppendLine();
+
+        var occupied = snap.OccupiedRouteIds.ToHashSet();
+        var free = snap.Routes.Where(r => !occupied.Contains(r.Id)).Take(60).ToList();
+        sb.AppendLine("【地图上还空着的路线（节选）】");
+        foreach (var r in free) sb.AppendLine($"- id={r.Id} {r}");
+        sb.AppendLine();
+
+        sb.AppendLine("【availableActions】");
+        foreach (var a in snap.AvailableActions) sb.AppendLine($"- {a}");
+        sb.AppendLine();
+
+        if (history is { Count: > 0 })
+        {
+            sb.AppendLine("【最近几步】");
+            foreach (var h in history.TakeLast(8))
+                sb.AppendLine($"- {h.Speaker}: {h.Text}");
+            sb.AppendLine();
+        }
+
+        sb.AppendLine("现在输出一个 JSON 对象。");
+        return sb.ToString();
+    }
+
+    public sealed record ClaimOption(Route Route, TrainColor PayColor, int Need, int Locomotives);
+
+    /// <summary>根据手牌算出当前能修的路线（含灰路的颜色选择）。</summary>
+    public static List<ClaimOption> ComputeClaimable(GameSnapshot snap)
+    {
+        var result = new List<ClaimOption>();
+        var occupied = snap.OccupiedRouteIds.ToHashSet();
+        var hand = snap.Hand.ToDictionary(h => h.Color, h => h.Count);
+        hand.TryGetValue(TrainColor.Locomotive, out var locos);
+
+        foreach (var route in snap.Routes)
+        {
+            if (occupied.Contains(route.Id)) continue;
+
+            if (route.IsGray)
+            {
+                foreach (var color in new[]
+                         {
+                             TrainColor.Purple, TrainColor.White, TrainColor.Blue, TrainColor.Yellow,
+                             TrainColor.Orange, TrainColor.Black, TrainColor.Red, TrainColor.Green
+                         })
+                {
+                    hand.TryGetValue(color, out var have);
+                    var need = Math.Max(0, route.Length - have);
+                    if (need <= locos && locos >= need)
+                    {
+                        result.Add(new ClaimOption(route, color, route.Length, need));
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                hand.TryGetValue(route.Color, out var have);
+                var need = Math.Max(0, route.Length - have);
+                if (need <= locos && locos >= need)
+                    result.Add(new ClaimOption(route, route.Color, route.Length, need));
+            }
+        }
+
+        return result.OrderByDescending(o => o.Route.Points).ToList();
+    }
+
+    public static string DescribePhase(GamePhase phase) => phase switch
+    {
+        GamePhase.Home => "主页",
+        GamePhase.Waiting => "等待室",
+        GamePhase.TicketChoice => "选初始车票",
+        GamePhase.Playing => "对局中",
+        GamePhase.Finished => "已结束",
+        _ => "未知"
+    };
+}
+
+public sealed record ChatTurn(string Speaker, string Text);

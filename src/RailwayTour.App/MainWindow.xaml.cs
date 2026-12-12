@@ -1,0 +1,1386 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using RailwayTour.App.Browser;
+using RailwayTour.Core.Ai;
+using RailwayTour.Core.Automation;
+using RailwayTour.Core.Engine;
+using RailwayTour.Core.Games;
+using RailwayTour.Core.Models;
+using RailwayTour.Core.Replay;
+using RailwayTour.Core.Settings;
+using RailwayTour.Core.Usage;
+
+namespace RailwayTour.App;
+
+/// <summary>
+/// 一个浏览器「槽位」：玩家或某个 AI。
+/// AI 的 WebView2 常驻在离屏宿主窗口里，关掉可见窗口只影响显示。
+/// </summary>
+public sealed class BrowserSlot : INotifyPropertyChanged
+{
+    private bool _windowVisible;
+    private string _status = "未启动";
+    private int _seat;
+    private string _lastAction = string.Empty;
+
+    public required BotBrowser Browser { get; init; }
+    public required BotRole Role { get; init; }
+    public IGameBot? Bot { get; set; }
+
+    public Window? HostWindow { get; set; }
+    public Window? ViewWindow { get; set; }
+
+    public string DisplayName => Browser.DisplayName;
+    public string UserAgent => Browser.UserAgent;
+    public bool IsAi => Role == BotRole.Ai;
+
+    public int Seat
+    {
+        get => _seat;
+        set { _seat = value; OnPropertyChanged(); OnPropertyChanged(nameof(SeatText)); }
+    }
+
+    public string SeatText => _seat > 0 ? $"#{_seat}" : "—";
+
+    public string Status
+    {
+        get => _status;
+        set { _status = value; OnPropertyChanged(); }
+    }
+
+    public string LastAction
+    {
+        get => _lastAction;
+        set { _lastAction = value; OnPropertyChanged(); }
+    }
+
+    public bool WindowVisible
+    {
+        get => _windowVisible;
+        set { _windowVisible = value; OnPropertyChanged(); OnPropertyChanged(nameof(WindowToggleText)); }
+    }
+
+    public string WindowToggleText => WindowVisible ? "关闭窗口" : "打开窗口";
+
+    // ---------------------------------------------------------- 每个窗口独立模型与花费
+
+    private ApiEndpoint? _selectedModel;
+    private bool _modelSelectable = true;
+    private decimal _cost;
+    private Currency _costCurrency = Currency.Cny;
+    private int _callCount;
+
+    /// <summary>可选的模型列表（设置页里配置的所有 API）。</summary>
+    public IReadOnlyList<ApiEndpoint> ModelChoices
+    {
+        get => _modelChoices;
+        set { _modelChoices = value; OnPropertyChanged(); }
+    }
+    private IReadOnlyList<ApiEndpoint> _modelChoices = Array.Empty<ApiEndpoint>();
+
+    /// <summary>该窗口当前用的模型。</summary>
+    public ApiEndpoint? SelectedModel
+    {
+        get => _selectedModel;
+        set
+        {
+            if (ReferenceEquals(_selectedModel, value)) return;
+            _selectedModel = value;
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>开局后锁定模型，不能再改。</summary>
+    public bool ModelSelectable
+    {
+        get => _modelSelectable;
+        set { _modelSelectable = value; OnPropertyChanged(); }
+    }
+
+    /// <summary>该窗口累计花费。</summary>
+    public decimal Cost
+    {
+        get => _cost;
+        set { _cost = value; OnPropertyChanged(); OnPropertyChanged(nameof(CostText)); }
+    }
+
+    public Currency CostCurrency
+    {
+        get => _costCurrency;
+        set { _costCurrency = value; OnPropertyChanged(); OnPropertyChanged(nameof(CostText)); }
+    }
+
+    public int CallCount
+    {
+        get => _callCount;
+        set { _callCount = value; OnPropertyChanged(); OnPropertyChanged(nameof(CostText)); }
+    }
+
+    /// <summary>花费显示：¥0.0123（12 次）。未配置单价时显示 —。</summary>
+    public string CostText
+    {
+        get
+        {
+            if (_callCount == 0) return "—";
+            var symbol = _costCurrency == Currency.Usd ? "$" : "¥";
+            return $"{symbol}{_cost:0.0000}";
+        }
+    }
+
+    /// <summary>累加一次调用花费。</summary>
+    public void AddCost(decimal cost, Currency currency, int calls = 1)
+    {
+        CostCurrency = currency;
+        Cost += cost;
+        CallCount += calls;
+    }
+
+    private int _promptTokens;
+    private int _completionTokens;
+
+    public int PromptTokens => _promptTokens;
+    public int CompletionTokens => _completionTokens;
+    public int TotalTokens => _promptTokens + _completionTokens;
+
+    /// <summary>累加 token。</summary>
+    public void AddTokens(int prompt, int completion)
+    {
+        _promptTokens += prompt;
+        _completionTokens += completion;
+        OnPropertyChanged(nameof(PromptTokens));
+        OnPropertyChanged(nameof(CompletionTokens));
+        OnPropertyChanged(nameof(TotalTokens));
+        OnPropertyChanged(nameof(CostText));
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    private void OnPropertyChanged([CallerMemberName] string? name = null)
+        => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}
+
+public partial class MainWindow : Window
+{
+    private AppSettings _settings = new();
+    private readonly ObservableCollection<BrowserSlot> _slots = new();
+    private readonly List<string> _logLines = new();
+    private CancellationTokenSource? _loopCts;
+    private Task? _loopTask;
+    private bool _running;
+    private string _replayRoot = string.Empty;
+    private ReplaySession? _activeReplay;
+    private GameProfile _profile = GameProfile.RailwayUs;
+    private BrowserSlot? _playerSlot;
+    private readonly UsageLedger _ledger = new();
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        LoadSettings();
+        SlotList.ItemsSource = _slots;
+        UpdateBackendInfo();
+        Closing += OnClosing;
+    }
+
+    // ------------------------------------------------------------ 设置
+
+    private static string SettingsPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "RailwayTour", "settings.json");
+
+    private static string ReplayRoot => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "RailwayTour", "replays");
+
+    private void LoadSettings()
+    {
+        try
+        {
+            if (File.Exists(SettingsPath))
+                _settings = AppSettings.FromJson(File.ReadAllText(SettingsPath));
+        }
+        catch (IOException)
+        {
+            _settings = new AppSettings();
+        }
+
+        _replayRoot = ReplayRoot;
+        Directory.CreateDirectory(_replayRoot);
+
+        ModeCombo.ItemsSource = GameProfile.All;
+        ModeCombo.SelectedItem = GameProfile.FromVariant(_settings.Variant);
+        if (ModeCombo.SelectedItem == null) ModeCombo.SelectedIndex = 0;
+
+        RoomIdBox.Text = string.Empty;
+        UaBox.Text = _settings.UserAgent;
+        AutoPlayCheck.IsChecked = _settings.AutoPlay;
+        AutoSitCheck.IsChecked = _settings.AutoSit;
+        CaptureCheck.IsChecked = _settings.CaptureSnapshots;
+        DelayBox.Text = _settings.ActionDelayMs.ToString();
+        StepMsBox.Text = _settings.ReplayStepMs.ToString();
+
+        RefreshPlayerCountChoices();
+
+        RefreshModelCombos();
+        RefreshReplayList();
+        UpdateSeatPanel();
+    }
+
+    private void SaveSettings()
+    {
+        try
+        {
+            if (ModeCombo.SelectedItem is GameProfile p)
+            {
+                _settings.Variant = p.Kind switch
+                {
+                    GameKind.RailwayEu => "eu",
+                    GameKind.Catan => "ktd",
+                    _ => "us"
+                };
+            }
+
+            _settings.UserAgent = string.IsNullOrWhiteSpace(UaBox.Text) ? _settings.UserAgent : UaBox.Text.Trim();
+            _settings.AutoPlay = AutoPlayCheck.IsChecked == true;
+            _settings.AutoSit = AutoSitCheck.IsChecked == true;
+            _settings.CaptureSnapshots = CaptureCheck.IsChecked == true;
+            if (int.TryParse(DelayBox.Text, out var d)) _settings.ActionDelayMs = Math.Max(100, d);
+            if (int.TryParse(StepMsBox.Text, out var s)) _settings.ReplayStepMs = Math.Max(200, s);
+
+            if (PlayerModelCombo.SelectedValue is string pid) _settings.PlayerModelId = pid;
+            if (TranslatorModelCombo.SelectedValue is string tid) _settings.TranslatorModelId = tid;
+            _settings.NpcModelIds = NpcModelList.SelectedItems.Cast<ApiEndpoint>().Select(x => x.Id).ToList();
+
+            if (DeckCombo.SelectedItem is string deck) _settings.DeckName = deck;
+            _settings.ExpectedPlayers = PlayerCountCombo.SelectedItem is int n ? n : 0;
+
+            Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
+            File.WriteAllText(SettingsPath, _settings.ToJson());
+        }
+        catch (IOException ex)
+        {
+            Log("保存设置失败: " + ex.Message);
+        }
+    }
+
+    /// <summary>把内置本地算法加回模型池（删掉了也能一键找回）。</summary>
+    private void AddLocalBrainClick(object sender, RoutedEventArgs e)
+    {
+        if (_settings.ModelPool.Any(m => LocalBrain.IsLocal(m)))
+        {
+            Log("[本地算法] 已经在模型池里了");
+            return;
+        }
+
+        _settings.ModelPool.Insert(0, LocalBrain.CreateEndpoint());
+        RefreshModelCombos();
+        SaveSettings();
+        Log("[本地算法] 已加入模型池（不联网、不花钱）");
+    }
+
+    /// <summary>导入 API：按厂商预设选地址、检测 Key、挑模型、定思考强度。</summary>
+    private void ImportModelsClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var dlg = new ImportModelsWindow { Owner = this };
+            var ok = dlg.ShowDialog();
+            Log($"[导入] 对话框返回 {ok}，待导入 {dlg.Imported.Count} 个");
+
+            if (ok != true || dlg.Imported.Count == 0) return;
+
+            foreach (var ep in dlg.Imported) _settings.ModelPool.Add(ep);
+
+            RefreshModelCombos();
+            SaveSettings();
+            Log($"[导入] 添加了 {dlg.Imported.Count} 个模型：{string.Join("、", dlg.Imported.Select(m => m.DisplayLong))}");
+        }
+        catch (Exception ex)
+        {
+            Log($"[导入] 打开导入窗口失败：{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private void RefreshModelCombos()
+    {
+        var pool = _settings.ModelPool;
+
+        PlayerModelCombo.ItemsSource = pool;
+        PlayerModelCombo.DisplayMemberPath = "DisplayLong";
+        PlayerModelCombo.SelectedValuePath = "Id";
+        PlayerModelCombo.SelectedValue = _settings.PlayerModel?.Id;
+
+        TranslatorModelCombo.ItemsSource = pool;
+        TranslatorModelCombo.DisplayMemberPath = "DisplayLong";
+        TranslatorModelCombo.SelectedValuePath = "Id";
+        TranslatorModelCombo.SelectedValue = _settings.TranslatorModel?.Id;
+
+        NpcModelList.ItemsSource = pool;
+        NpcModelList.DisplayMemberPath = "DisplayLong";
+        NpcModelList.SelectedValuePath = "Id";
+        NpcModelList.SelectionMode = SelectionMode.Multiple;
+
+        ModelPoolList.ItemsSource = pool;
+        ModelPoolList.DisplayMemberPath = "DisplayLong";
+        ModelPoolList.SelectedValuePath = "Id";
+    }
+
+    private void UpdateBackendInfo()
+    {
+        var ffmpeg = VideoComposer.FindFfmpeg();
+        BackendInfo.Text = ffmpeg != null
+            ? $"视频后端: ffmpeg ({ffmpeg})"
+            : "视频后端: Windows Media Foundation（系统自带，输出 mp4）";
+    }
+
+    // ------------------------------------------------------------ 模式
+
+    private void ModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (ModeCombo.SelectedItem is not GameProfile p) return;
+        _profile = p;
+        DeckCombo.ItemsSource = p.DeckOptions.Count > 0 ? p.DeckOptions : null;
+        if (p.DeckOptions.Count > 0) DeckCombo.SelectedIndex = 0;
+
+        ModeNote.Text = p.Implemented
+            ? $"{p.BaseUrl}  ·  牌组：{string.Join(" / ", p.DeckOptions)}"
+            : $"⚠ {p.Note}";
+        ModeNote.Foreground = p.Implemented
+            ? (Brush)FindResource("MutedBrush")
+            : (Brush)FindResource("DangerBrush");
+
+        RefreshPlayerCountChoices();
+    }
+
+    // ------------------------------------------------------------ 启动房间
+
+    private async void StartClick(object sender, RoutedEventArgs e)
+    {
+        if (_running)
+        {
+            await StopAsync();
+            return;
+        }
+
+        if (!_profile.Implemented)
+        {
+            Log($"「{_profile.DisplayName}」还没适配：{_profile.Note}");
+            return;
+        }
+
+        // 房间号只能是字母数字、最多 8 位；中文和符号会 404
+        var room = GameProfile.SanitizeRoomId(RoomIdBox.Text);
+        if (room.Length == 0)
+        {
+            room = NewRoomId();
+            RoomIdBox.Text = room;
+            Log($"未填房间号，自动使用 {room}");
+        }
+        else if (room != RoomIdBox.Text)
+        {
+            RoomIdBox.Text = room;
+            Log($"[房间号] 已清理为 {room}");
+        }
+
+        SaveSettings();
+
+        _activeReplay = new ReplaySession
+        {
+            RoomId = room,
+            Directory = Path.Combine(_replayRoot, DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + room)
+        };
+        Directory.CreateDirectory(_activeReplay.Directory);
+        // 开局就把超出 5 局的旧回放清掉，避免目录越积越多
+        PruneReplays();
+
+        _slots.Clear();
+        _playerSlot = null;
+        _running = true;
+        StartButton.Content = "停止";
+        _loopCts = new CancellationTokenSource();
+
+        try
+        {
+            // 只开 AI：玩家可以异地/其他设备进来，本机不必占座
+            await AddAiInternalAsync(room);
+            StartLoop();
+            Log($"=== {_profile.DisplayName} 房间 {room} 已打开（1 个 AI 已就位） ===");
+            Log("纯 AI 对局也可以：再加 AI 就能让它们自己打。玩家可从其他设备进同一房间，或点「玩家进入」占座。");
+        }
+        catch (Exception ex)
+        {
+            Log("启动失败: " + ex.GetBaseException().Message);
+            await StopAsync();
+        }
+    }
+
+    private static string DefaultUa() =>
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+    private async Task CreateHostAndViewAsync(BrowserSlot slot, string room, bool showWindow)
+    {
+        // 离屏宿主必须「可见」，否则 Chromium 会节流渲染与定时器
+        var host = new Window
+        {
+            Title = "RailwayTourHost-" + slot.DisplayName,
+            Width = 1100,
+            Height = 820,
+            Left = -6000,
+            Top = -6000,
+            ShowInTaskbar = false,
+            WindowStyle = WindowStyle.None,
+            ResizeMode = ResizeMode.NoResize,
+            ShowActivated = false,
+            Content = new Grid(),
+            Background = new SolidColorBrush(Color.FromRgb(0x28, 0x32, 0x46))
+        };
+        host.Show();
+        slot.HostWindow = host;
+
+        await slot.Browser.InitializeAsync((Grid)host.Content);
+
+        await slot.Browser.NavigateAsync(_profile.RoomUrl(room));
+        slot.Status = "已打开";
+
+        if (showWindow) ShowViewWindow(slot);
+
+        // 等页面真正加载完（首帧 + WebSocket 连接 + 渲染）
+        await WaitForLoadedAsync(slot.Browser, TimeSpan.FromSeconds(20));
+    }
+
+    /// <summary>轮询直到页面可探测（不是 Unknown / 空白）。</summary>
+    private static async Task WaitForLoadedAsync(BotBrowser browser, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(700);
+            var probe = await browser.ProbeAsync();
+            if (probe == null) continue;
+            if (probe.Phase is not ("Unknown" or "Home")) return;
+            if (probe.Seats.Count > 0 || probe.JoinableSeats.Count > 0) return;
+        }
+    }
+
+    private void ShowViewWindow(BrowserSlot slot)
+    {
+        if (slot.ViewWindow != null)
+        {
+            Reparent(slot, (Panel)slot.ViewWindow.Content);
+            slot.ViewWindow.Show();
+            slot.ViewWindow.Activate();
+            slot.WindowVisible = true;
+            return;
+        }
+
+        var grid = new Grid();
+        var win = new Window
+        {
+            Title = $"{slot.DisplayName} — {(slot.IsAi ? "AI（只读）" : "玩家（可操作）")}",
+            Width = 1100,
+            Height = 820,
+            Content = grid,
+            Background = new SolidColorBrush(Color.FromRgb(0x28, 0x32, 0x46))
+        };
+
+        // 关窗时把 WebView2 搬回离屏宿主：浏览器始终挂在可见宿主里渲染，AI 不被节流
+        win.Closing += (_, e) =>
+        {
+            e.Cancel = true;
+            if (slot.HostWindow?.Content is Panel hostPanel)
+                Reparent(slot, hostPanel);
+            win.Hide();
+            slot.WindowVisible = false;
+            Log($"[{slot.DisplayName}] 窗口已关闭（后台继续运行）");
+        };
+
+        slot.ViewWindow = win;
+        Reparent(slot, grid);
+        win.Show();
+        slot.WindowVisible = true;
+    }
+
+    private static void Reparent(BrowserSlot slot, Panel target)
+    {
+        if (slot.Browser.View.Parent is Panel oldParent)
+            oldParent.Children.Remove(slot.Browser.View);
+        if (!target.Children.Contains(slot.Browser.View))
+            target.Children.Add(slot.Browser.View);
+    }
+
+    private void ToggleWindowClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: BrowserSlot slot }) return;
+        if (slot.WindowVisible)
+        {
+            if (slot.HostWindow?.Content is Panel hostPanel)
+                Reparent(slot, hostPanel);
+            slot.ViewWindow?.Hide();
+            slot.WindowVisible = false;
+            Log($"[{slot.DisplayName}] 窗口已隐藏（后台继续运行）");
+        }
+        else
+        {
+            ShowViewWindow(slot);
+        }
+    }
+
+    // ------------------------------------------------------------ 玩家进入
+
+    private async void PlayerJoinClick(object sender, RoutedEventArgs e)
+    {
+        if (!_running)
+        {
+            Log("请先点「开始」打开房间");
+            return;
+        }
+
+        if (_playerSlot != null)
+        {
+            // 已经在场：切换窗口显示
+            if (_playerSlot.WindowVisible)
+            {
+                if (_playerSlot.HostWindow?.Content is Panel hp) Reparent(_playerSlot, hp);
+                _playerSlot.ViewWindow?.Hide();
+                _playerSlot.WindowVisible = false;
+            }
+            else
+            {
+                ShowViewWindow(_playerSlot);
+            }
+            return;
+        }
+
+        var room = RoomIdBox.Text.Trim();
+        var ua = string.IsNullOrWhiteSpace(_settings.UserAgent) ? DefaultUa() : _settings.UserAgent;
+        var nick = string.IsNullOrWhiteSpace(_settings.Nickname) ? "我" : _settings.Nickname;
+
+        var slot = new BrowserSlot
+        {
+            Browser = new BotBrowser(BotRole.Player, 0, nick, ua),
+            Role = BotRole.Player
+        };
+        _playerSlot = slot;
+        _slots.Insert(0, slot);
+
+        await CreateHostAndViewAsync(slot, room, showWindow: true);
+
+        if (_settings.AutoSit)
+        {
+            var raw = await slot.Browser.ExecuteAsync(ActionScripts.SetNickname(nick));
+            if (raw != null) Log($"[玩家] 昵称: {raw}");
+            raw = await slot.Browser.ExecuteAsync(ActionScripts.SitDown(0));
+            Log($"[玩家] 坐下: {raw}");
+        }
+
+        if (_settings.AutoPlay && _activeReplay != null)
+        {
+            slot.Bot = CreateBot(slot, nick, "Player", _settings.PlayerModel);
+            StartLoop();
+        }
+        else
+        {
+            // 玩家窗口也要自动过「选起始车票」这一步，否则整局开不了局。
+            // 只做选票，不代打（对局中的操作留给玩家本人）。
+            _ = AutoKeepTicketsAsync(slot);
+        }
+
+        UpdateSeatPanel();
+        Log("[玩家] 本机玩家已进入房间");
+    }
+
+    /// <summary>
+    /// 玩家窗口的「选起始车票」自动处理：只点票 + 确认，不做别的。
+    /// 选票是开局必经步骤，卡在这里整局都动不了。
+    /// </summary>
+    private async Task AutoKeepTicketsAsync(BrowserSlot slot)
+    {
+        for (var i = 0; i < 40; i++)
+        {
+            await Task.Delay(1500);
+            if (!_running) return;
+
+            try
+            {
+                var raw = await slot.Browser.ExecuteAsync(ProbeScriptRunner.Script);
+                var probe = PageProbe.Parse(raw);
+                if (probe == null) continue;
+
+                if (probe.Phase == "TicketChoice" && probe.OfferedTickets.Count >= 2)
+                {
+                    if (!probe.CanConfirmTickets)
+                    {
+                        await slot.Browser.ExecuteAsync(ActionScripts.SelectTopTickets(2));
+                        continue;
+                    }
+
+                    var ids = probe.OfferedTickets.Take(2).Select(t => t.Id).ToList();
+                    var r = await slot.Browser.ExecuteAsync(ActionScripts.KeepTickets(ids));
+                    Log($"[玩家] 自动保留起始车票: {r}");
+                    return;
+                }
+
+                // 已经过了选票阶段就不用再管
+                if (probe.Phase is "Playing" or "Finished") return;
+            }
+            catch
+            {
+                // 窗口关了就退出
+                return;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ AI 增删
+
+    private async void AddAiClick(object sender, RoutedEventArgs e)
+    {
+        if (!_running)
+        {
+            Log("请先点「开始」打开房间");
+            return;
+        }
+        await AddAiInternalAsync(RoomIdBox.Text.Trim());
+        StartLoop();
+    }
+
+    private async Task AddAiInternalAsync(string room)
+    {
+        var index = _slots.Count(s => s.IsAi);
+        var ua = _settings.NpcUserAgents.Count > 0
+            ? _settings.NpcUserAgents[index % _settings.NpcUserAgents.Count]
+            : DefaultUa();
+
+        var slot = new BrowserSlot
+        {
+            Browser = new BotBrowser(BotRole.Ai, index + 1, "AI" + (index + 1), ua),
+            Role = BotRole.Ai,
+            ModelChoices = _settings.ModelPool.ToList(),
+            SelectedModel = PickModelForNewSlot()
+        };
+        _slots.Add(slot);
+        await CreateHostAndViewAsync(slot, room, showWindow: true);
+
+        RenameAiSlots();
+        UpdateSeatPanel();
+        Log($"[AI{index + 1}] 已加入 · 模型 {slot.SelectedModel?.Name ?? "未选"}");
+    }
+
+    /// <summary>给新窗口挑一个模型：优先还没人用的，都用了就轮着来。</summary>
+    private ApiEndpoint? PickModelForNewSlot()
+    {
+        var models = _settings.ModelPool;
+        if (models.Count == 0) return null;
+
+        var used = _slots.Select(s => s.SelectedModel?.Id).Where(id => id != null).ToHashSet();
+        return models.FirstOrDefault(m => !used.Contains(m.Id)) ?? models[_slots.Count % models.Count];
+    }
+
+    /// <summary>窗口内换模型（只在开局前可用）。</summary>
+    private void SlotModelChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (sender is not ComboBox { Tag: BrowserSlot slot }) return;
+        if (slot.SelectedModel == null) return;
+
+        Log($"[{slot.DisplayName}] 模型 → {slot.SelectedModel.Name}");
+    }
+
+    /// <summary>按「最终 AI 总数」重新分配昵称：1 个=AI，2 个=AI/ai，3+=A1/A2/A3。</summary>
+    private void RenameAiSlots()
+    {
+        var ais = _slots.Where(s => s.IsAi).ToList();
+        for (var i = 0; i < ais.Count; i++)
+            ais[i].Browser.DisplayName = NicknameAllocator.ForIndex(i, ais.Count);
+    }
+
+    private void RemoveAiClick(object sender, RoutedEventArgs e)
+    {
+        var ai = _slots.LastOrDefault(s => s.IsAi);
+        if (ai == null) return;
+
+        ai.Bot?.Stop();
+        ai.Bot?.SaveReplay();
+        ai.ViewWindow?.Hide();
+        ai.HostWindow?.Close();
+        _slots.Remove(ai);
+
+        RenameAiSlots();
+        UpdateSeatPanel();
+        Log("[AI] 已移除最后一个 AI");
+    }
+
+    /// <summary>房主（第一个 AI 或本机玩家）自动开局时用的人数：已坐人数即可，全 AI 也能斗蛐蛐。</summary>
+    /// <summary>
+    /// 人数下拉按游戏给不同范围：卡坦岛 2..8，铁路 2..5。
+    /// 之前写死 2..5，选不到卡坦岛支持的 6/7/8 人。
+    /// </summary>
+    private void RefreshPlayerCountChoices()
+    {
+        var counts = _profile.PlayerCounts;
+        PlayerCountCombo.ItemsSource = counts;
+        if (PlayerCountCombo.SelectedItem is not int cur || !counts.Contains(cur))
+            PlayerCountCombo.SelectedItem = counts.Count > 0 ? counts[0] : 2;
+    }
+
+    private void SyncExpectedPlayers()
+    {
+        var ais = _slots.Count(s => s.IsAi);
+        var hasPlayer = _playerSlot != null ? 1 : 0;
+        var natural = ais + hasPlayer;
+
+        // 上限按游戏来：卡坦岛 2..8，铁路 2..5
+        var max = _profile.Kind == GameKind.Catan ? 8 : 5;
+        if (natural < 2) natural = 2;
+        if (natural > max) natural = max;
+
+        if (PlayerCountCombo.SelectedItem is not int cur || cur != natural)
+        {
+            PlayerCountCombo.SelectedItem = natural;
+            Log($"人数自动设为 {natural}（AI {ais} + 玩家 {hasPlayer}）");
+        }
+    }
+
+    private void UpdateSeatPanel()
+    {
+        var ais = _slots.Where(s => s.IsAi).ToList();
+        AiSummary.Text = ais.Count == 0
+            ? "—"
+            : string.Join("、", ais.Select(a => a.DisplayName));
+
+        NicknameHint.Text = ais.Count == 0
+            ? ""
+            : "昵称规则：1 个=AI，2 个=AI / ai，3 个及以上=A1、A2、A3…";
+
+        if (_playerSlot == null)
+        {
+            PlayerStateText.Text = ais.Count >= 2
+                ? "未进入（纯 AI 对局可正常进行）"
+                : "未进入（可由其他设备加入）";
+            PlayerJoinButton.Content = "玩家进入";
+        }
+        else
+        {
+            PlayerStateText.Text = _playerSlot.Seat > 0
+                ? $"已进入 · 座位 #{_playerSlot.Seat}"
+                : "已进入 · 未坐";
+            PlayerJoinButton.Content = _playerSlot.WindowVisible ? "隐藏玩家窗口" : "显示玩家窗口";
+        }
+
+        if (_running) SyncExpectedPlayers();
+    }
+
+    // ------------------------------------------------------------ 房主控制
+
+    private async void ApplyConfigClick(object sender, RoutedEventArgs e)
+    {
+        if (!_running) { Log("请先开始"); return; }
+
+        var owner = FindOwnerSlot();
+        if (owner == null) { Log("没有找到房主窗口"); return; }
+
+        var players = PlayerCountCombo.SelectedItem is int n ? n : 0;
+        var deck = DeckCombo.SelectedItem as string;
+        var raw = await owner.Browser.ExecuteAsync(ActionScripts.ConfigureGame(players, deck));
+        Log($"[{owner.DisplayName}] 应用配置: {raw}");
+    }
+
+    private async void HostStartClick(object sender, RoutedEventArgs e)
+    {
+        if (!_running) { Log("请先开始"); return; }
+
+        var owner = FindOwnerSlot();
+        if (owner == null) { Log("没有找到房主窗口"); return; }
+
+        var want = PlayerCountCombo.SelectedItem is int n ? n : 0;
+        var occupied = owner.Bot?.LastStatus?.OccupiedSeats ?? 0;
+        if (want > 0 && occupied < want)
+            Log($"⚠ 当前只有 {occupied} 人坐下，目标是 {want} 人；等其他人（含异地玩家）进来再开始。");
+
+        var deck = DeckCombo.SelectedItem as string;
+        var raw = await owner.Browser.ExecuteAsync(ActionScripts.StartGame(want, deck));
+        Log($"[{owner.DisplayName}] 开始游戏: {raw}");
+    }
+
+    private BrowserSlot? FindOwnerSlot() =>
+        _slots.FirstOrDefault(s => s.Browser.IsReady && s.Bot?.LastStatus?.IsOwner == true)
+        ?? _slots.FirstOrDefault(s => s.Browser.IsReady);
+
+    private async void EndGameClick(object sender, RoutedEventArgs e)
+    {
+        var owner = FindOwnerSlot();
+        if (owner == null) { Log("没有可用的浏览器窗口"); return; }
+
+        var raw = await owner.Browser.ExecuteAsync(ActionScripts.EndGame());
+        Log($"[{owner.DisplayName}] 结束游戏: {raw}");
+    }
+
+    // ------------------------------------------------------------ 循环
+
+    private void StartLoop()
+    {
+        if (_loopCts == null)
+        {
+            Log("[循环] 未启动：_loopCts 为 null");
+            return;
+        }
+        var token = _loopCts.Token;
+
+        // 给还没有 Bot 的 AI 槽位补上
+        var ais = _slots.Where(s => s.IsAi).ToList();
+        for (var i = 0; i < ais.Count; i++)
+        {
+            if (ais[i].Bot != null) continue;
+            // 每个窗口用它自己选的模型；没选就退回设置页的默认
+            var model = ais[i].SelectedModel ?? _settings.NpcModel(ais.Count > 1 ? i : 0);
+            ais[i].Bot = CreateBot(ais[i], ais[i].DisplayName, "AI", model);
+        }
+
+        // 开局后锁定模型选择
+        foreach (var s in _slots) s.ModelSelectable = false;
+
+        var botCount = _slots.Count(s => s.Bot != null);
+        if (_loopTask == null || _loopTask.IsCompleted)
+        {
+            _loopTask = Task.Run(async () => await LoopAsync(token));
+            Log($"[循环] 已启动，{botCount} 个 Bot，间隔 {_settings.PollIntervalMs}ms");
+        }
+        else
+        {
+            Log($"[循环] 已在运行，{botCount} 个 Bot");
+        }
+    }
+
+    private IGameBot CreateBot(BrowserSlot slot, string nickname, string kind, ApiEndpoint model)
+    {
+        var dir = Path.Combine(_activeReplay!.Directory, slot.DisplayName);
+
+        // 该窗口的花费：只统计它自己那个模型 + 这段对局期间的调用
+        var ledger = new UsageLedger();
+
+        void OnUsage(UsageRecord record)
+        {
+            _ledger.Add(record);
+            Dispatcher.InvokeAsync(() =>
+            {
+                slot.AddCost(record.Cost, record.Currency);
+                slot.AddTokens(record.PromptTokens, record.CompletionTokens);
+            });
+        }
+
+        Task LogAsync(string msg) => Dispatcher.InvokeAsync(() => Log(msg)).Task;
+
+        // ---------- 卡坦岛：另一套规则、另一套脚本 ----------
+        if (_profile.Kind == GameKind.Catan)
+        {
+            var catanOptions = new CatanBotOptions
+            {
+                RoomId = RoomIdBox.Text.Trim(),
+                Model = model,
+                Nickname = nickname,
+                Seat = 0,
+                ActionDelayMs = _settings.ActionDelayMs,
+                PollIntervalMs = _settings.PollIntervalMs,
+                ReplayDirectory = dir,
+                ActorKind = kind,
+                PlayerCount = PlayerCountCombo.SelectedItem is int pc ? pc : 0,
+                MapSize = null
+            };
+
+            return new CatanBot(
+                catanOptions,
+                (script, ct) => slot.Browser.ExecuteAsync(script, ct),
+                (x, y, ct) => slot.Browser.ClickAtAsync(x, y, ct),
+                LogAsync,
+                ai: new AiClient(ledger) { OnUsage = OnUsage },
+                ledger,
+                OnUsage);
+        }
+
+        // ---------- 铁路环游 ----------
+        var options = new BotOptions
+        {
+            RoomId = RoomIdBox.Text.Trim(),
+            Model = model,
+            Nickname = nickname,
+            // 0 = 坐最小可坐座位；异地玩家可能先占了位置，不能写死
+            Seat = 0,
+            ActionDelayMs = _settings.ActionDelayMs,
+            PollIntervalMs = _settings.PollIntervalMs,
+            CaptureSnapshots = _settings.CaptureSnapshots,
+            ReplayDirectory = dir,
+            ActorKind = kind,
+            DeckName = DeckCombo.SelectedItem as string,
+            ExpectedPlayers = PlayerCountCombo.SelectedItem is int n ? n : 0
+        };
+
+        return new GameBot(
+            options,
+            (script, ct) => slot.Browser.ExecuteAsync(script, ct),
+            ct => slot.Browser.CapturePngAsync(ct),
+            msg => Dispatcher.InvokeAsync(() => Log(msg)).Task,
+            ledger,
+            OnUsage);
+    }
+
+    private async Task LoopAsync(CancellationToken ct)
+    {
+        var tick = 0;
+        while (!ct.IsCancellationRequested)
+        {
+            tick++;
+            foreach (var slot in _slots.ToList())
+            {
+                if (ct.IsCancellationRequested) break;
+                if (slot.Bot == null) continue;
+
+                try
+                {
+                    await slot.Bot.TickAsync(ct);
+                    var st = slot.Bot.LastStatus;
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        if (st == null) return;
+                        slot.Seat = st.MySeat;
+                        slot.Status = st.PhaseText;
+                        if (slot.Role == BotRole.Player) UpdateSeatPanel();
+                    });
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    await Dispatcher.InvokeAsync(() => Log($"[{slot.DisplayName}] 异常: {ex.GetBaseException().Message}"));
+                }
+            }
+
+            // 心跳：每 20 轮打一次，用来确认循环确实在跑
+            if (tick % 20 == 0)
+            {
+                var n = _slots.Count(s => s.Bot != null);
+                await Dispatcher.InvokeAsync(() => Log($"[循环] 第 {tick} 轮，{n} 个 Bot 在跑"));
+            }
+            else if (tick == 1)
+            {
+                var n = _slots.Count(s => s.Bot != null);
+                await Dispatcher.InvokeAsync(() => Log($"[循环] 已开始，{n} 个 Bot 在跑"));
+            }
+
+            try { await Task.Delay(_settings.PollIntervalMs, ct); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
+    private async void StopClick(object sender, RoutedEventArgs e) => await StopAsync();
+
+    private async Task StopAsync()
+    {
+        _running = false;
+        _loopCts?.Cancel();
+        _loopCts = null;
+        StartButton.Content = "开始";
+
+        foreach (var slot in _slots)
+        {
+            slot.Bot?.Stop();
+            slot.Bot?.SaveReplay();
+            slot.ViewWindow?.Hide();
+            await slot.Browser.DisposeAsync();
+            slot.HostWindow?.Close();
+        }
+
+        _slots.Clear();
+        _playerSlot = null;
+        _activeReplay = null;
+        RefreshReplayList();
+        UpdateSeatPanel();
+        Log("已停止");
+    }
+
+    // ------------------------------------------------------------ 日志
+
+    /// <summary>
+    /// 日志是否自动跟随到底部。
+    /// 用户没动过 → 保持贴底；用户往上滚看历史 → 停止跟随，等他滚回底部再恢复。
+    /// </summary>
+    private bool _logFollow = true;
+
+    private void LogBox_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        // 只有「用户滚动」才算数（内容变化也会触发，那种不该改跟随状态）
+        if (e.ExtentHeightChange != 0) return;
+
+        _logFollow = e.VerticalOffset >= e.ExtentHeight - e.ViewportHeight - 2;
+    }
+
+    private void Log(string message)
+    {
+        var line = $"{DateTime.Now:HH:mm:ss} {message}";
+        _logLines.Add(line);
+
+        // 只 append，不要整体赋值：给 TextBox.Text 赋新值会把光标和滚动位置
+        // 重置到开头，日志一多就每加一行跳回顶部（踩过）。
+        if (_logLines.Count > 2000)
+        {
+            // 真正超限时才重建一次内容
+            _logLines.RemoveRange(0, 1000);
+            LogBox.Text = string.Join(Environment.NewLine, _logLines);
+            _logFollow = true;
+        }
+        else
+        {
+            if (LogBox.Text.Length > 0) LogBox.AppendText(Environment.NewLine);
+            LogBox.AppendText(line);
+        }
+
+        // 用户正在翻历史就别抢他的滚动位置
+        if (_logFollow)
+        {
+            LogBox.CaretIndex = LogBox.Text.Length;
+            LogBox.ScrollToEnd();
+        }
+
+        // 同时落盘，方便外部诊断（UI 日志有时看不到）
+        try
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "RailwayTour");
+            Directory.CreateDirectory(dir);
+            File.AppendAllText(Path.Combine(dir, "app.log"), line + Environment.NewLine);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 日志写不进去不影响主流程
+        }
+    }
+
+    // ------------------------------------------------------------ 设置页
+
+    /// <summary>明暗主题切换。暗色省眼但浅色更清晰，让用户自己选。</summary>
+    private void ThemeClick(object sender, RoutedEventArgs e)
+    {
+        var mode = Theme.Toggle(Application.Current);
+        ThemeButton.Content = Theme.Label;
+        Log(mode == Theme.Mode.Dark ? "[主题] 已切换到暗色" : "[主题] 已切换到亮色");
+    }
+
+    private void SaveSettingsClick(object sender, RoutedEventArgs e)
+    {
+        SaveSettings();
+        RefreshModelCombos();
+        Log("设置已保存");
+    }
+
+    private void AddModelClick(object sender, RoutedEventArgs e)
+    {
+        _settings.ModelPool.Add(new ApiEndpoint
+        {
+            Name = "新模型 " + (_settings.ModelPool.Count + 1),
+            Provider = "自定义"
+        });
+        RefreshModelCombos();
+    }
+
+    private void RemoveModelClick(object sender, RoutedEventArgs e)
+    {
+        if (ModelPoolList.SelectedItem is ApiEndpoint ep)
+        {
+            _settings.ModelPool.Remove(ep);
+            RefreshModelCombos();
+        }
+    }
+
+    private void EditModelClick(object sender, RoutedEventArgs e)
+    {
+        if (ModelPoolList.SelectedItem is not ApiEndpoint ep) return;
+        var dlg = new ModelEditorWindow(ep) { Owner = this };
+        if (dlg.ShowDialog() == true)
+        {
+            RefreshModelCombos();
+            SaveSettings();
+        }
+    }
+
+    /// <summary>生成一个像站点那样的房间号：小写字母 + 数字，6 位。</summary>
+    private static string NewRoomId()
+    {
+        const string alphabet = "abcdefghijkmnpqrstuvwxyz23456789";
+        var rnd = Random.Shared;
+        var chars = new char[6];
+        for (var i = 0; i < chars.Length; i++) chars[i] = alphabet[rnd.Next(alphabet.Length)];
+        return new string(chars);
+    }
+
+    // ------------------------------------------------------------ 分享链接
+
+    /// <summary>
+    /// 房间号输入变化：实时过滤成「字母 + 数字」并限长 8 位。
+    /// 站点前端本身就只保留 [a-zA-Z0-9]，中文和符号都会导致 404。
+    /// </summary>
+    private void RoomIdChanged(object sender, TextChangedEventArgs e)
+    {
+        var raw = RoomIdBox.Text;
+        var clean = GameProfile.SanitizeRoomId(raw);
+
+        if (clean != raw)
+        {
+            RoomIdBox.Text = clean;
+            RoomIdBox.CaretIndex = clean.Length;
+            Log($"[房间号] 只能输入字母或数字，最多 {GameProfile.MaxRoomIdLength} 位");
+        }
+    }
+
+    /// <summary>复制房间链接，方便发给异地/其他设备的玩家。</summary>
+    private void ShareLinkClick(object sender, RoutedEventArgs e)
+    {
+        var room = GameProfile.SanitizeRoomId(RoomIdBox.Text);
+        if (room.Length == 0)
+        {
+            Log("[分享] 请先填房间号（字母或数字，最多 8 位）");
+            return;
+        }
+
+        var url = _profile.RoomUrl(room);
+        try
+        {
+            Clipboard.SetText(url);
+            Log($"[分享] 已复制房间链接：{url}");
+        }
+        catch (Exception ex)
+        {
+            Log($"[分享] 复制失败（{ex.Message}），链接：{url}");
+        }
+    }
+
+    // ------------------------------------------------------------ 用量页
+
+    private void RefreshUsageClick(object sender, RoutedEventArgs e) => RefreshUsage();
+
+    private void ClearUsageClick(object sender, RoutedEventArgs e)
+    {
+        _ledger.Clear();
+        RefreshUsage();
+        Log("用量已清零");
+    }
+
+    private void RefreshUsage()
+    {
+        // 全局汇总（所有窗口加起来）
+        var totals = _ledger.TotalByCurrency();
+        var hasAny = _ledger.TotalCalls > 0;
+
+        if (!hasAny && _slots.All(s => s.CallCount == 0))
+        {
+            UsageTotalText.Text = "还没有调用记录";
+            UsageBreakdownText.Text = "对局开始后，每次 AI 调用都会在这里累计 token 与花费。";
+            UsageList.ItemsSource = null;
+            return;
+        }
+
+        UsageTotalText.Text = totals.Count == 0
+            ? "—"
+            : string.Join("  +  ", totals.OrderBy(kv => kv.Key)
+                .Select(kv => kv.Key == Currency.Usd ? $"${kv.Value:0.0000}" : $"¥{kv.Value:0.0000}"));
+
+        UsageBreakdownText.Text =
+            $"{_ledger.TotalCalls} 次调用 · 输入 {_ledger.TotalPromptTokens:N0} tok · " +
+            $"输出 {_ledger.TotalCompletionTokens:N0} tok · " +
+            $"合计 {_ledger.TotalPromptTokens + _ledger.TotalCompletionTokens:N0} tok";
+
+        // 每个窗口一行，各自模型与花费
+        var rows = _slots.Select(s => new UsageRow
+        {
+            SlotName = s.DisplayName,
+            ModelName = s.SelectedModel?.Name ?? "—",
+            CallsText = s.CallCount == 0 ? "—" : s.CallCount + " 次",
+            TokenText = s.TotalTokens > 0 ? s.TotalTokens.ToString("N0") + " tok" : "—",
+            CostText = s.CostText
+        }).ToList();
+
+        // 再按模型补上汇总行
+        foreach (var sum in _ledger.Summarize())
+        {
+            rows.Add(new UsageRow
+            {
+                SlotName = "合计",
+                ModelName = sum.ModelName,
+                CallsText = sum.Calls + " 次",
+                TokenText = sum.TotalTokens.ToString("N0") + " tok",
+                CostText = sum.CostText
+            });
+        }
+
+        UsageList.ItemsSource = rows;
+    }
+
+    // ------------------------------------------------------------ 回放页
+
+    /// <summary>回放最多保留几局，超出的自动删掉最旧的。</summary>
+    private const int MaxReplaySessions = 5;
+
+    /// <summary>
+    /// 只保留最近 N 局回放，删掉更旧的目录。
+    /// 目录名以 yyyyMMdd-HHmmss 开头，按名字倒序就是按时间倒序。
+    /// </summary>
+    private void PruneReplays()
+    {
+        if (!Directory.Exists(_replayRoot)) return;
+
+        var dirs = Directory.GetDirectories(_replayRoot)
+            .OrderByDescending(d => Path.GetFileName(d), StringComparer.Ordinal)
+            .ToList();
+
+        foreach (var old in dirs.Skip(MaxReplaySessions))
+        {
+            // 正在写入的这一局绝不能删
+            if (_activeReplay != null &&
+                string.Equals(Path.GetFullPath(old), Path.GetFullPath(_activeReplay.Directory),
+                    StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            try
+            {
+                Directory.Delete(old, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // 删不掉就算了（可能被别的程序占着），不影响主流程
+            }
+        }
+    }
+
+    private void RefreshReplayList()
+    {
+        ReplayList.ItemsSource = null;
+        if (!Directory.Exists(_replayRoot)) return;
+
+        PruneReplays();
+
+        var items = new List<ReplayListItem>();
+        foreach (var dir in Directory.GetDirectories(_replayRoot))
+        {
+            var sessionFile = Path.Combine(dir, "session.json");
+            items.Add(new ReplayListItem
+            {
+                Path = dir,
+                Name = Path.GetFileName(dir),
+                HasSession = File.Exists(sessionFile)
+            });
+        }
+
+        ReplayList.ItemsSource = items
+            .OrderByDescending(x => x.Name, StringComparer.Ordinal)
+            .Take(MaxReplaySessions)
+            .ToList();
+    }
+
+    private void RefreshReplayClick(object sender, RoutedEventArgs e) => RefreshReplayList();
+
+    private void ReplaySelected(object sender, SelectionChangedEventArgs e)
+    {
+        if (ReplayList.SelectedItem is not ReplayListItem item) return;
+        var sessionFile = Path.Combine(item.Path, "session.json");
+        if (!File.Exists(sessionFile))
+        {
+            TranscriptBox.Text = "这个目录没有 session.json";
+            return;
+        }
+
+        var session = ReplaySession.Load(sessionFile);
+        if (session == null)
+        {
+            TranscriptBox.Text = "读取失败";
+            return;
+        }
+
+        TranscriptBox.Text = session.BuildTranscript();
+        StepCountText.Text = $"共 {session.Steps.Count} 步";
+    }
+
+    private async void ExportVideoClick(object sender, RoutedEventArgs e)
+    {
+        if (ReplayList.SelectedItem is not ReplayListItem item) return;
+        var session = ReplaySession.Load(Path.Combine(item.Path, "session.json"));
+        if (session == null) return;
+
+        var frames = new List<VideoComposer.Frame>();
+        foreach (var step in session.Steps.OrderBy(s => s.Index))
+        {
+            if (string.IsNullOrEmpty(step.SnapshotFile)) continue;
+            var png = Path.Combine(item.Path, step.SnapshotFile);
+            if (File.Exists(png)) frames.Add(new VideoComposer.Frame(png, _settings.ReplayStepMs));
+        }
+
+        if (frames.Count == 0)
+        {
+            Log("没有快照可以合成视频");
+            return;
+        }
+
+        var output = Path.Combine(item.Path, "replay.mp4");
+        ExportButton.IsEnabled = false;
+        try
+        {
+            var composer = new VideoComposer();
+            var actual = await Task.Run(() => composer.Compose(frames, output, _settings.ReplayWidth, _settings.ReplayHeight));
+            Log($"视频已导出: {actual}（后端 {composer.LastBackend}）");
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(actual) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            Log("导出失败: " + ex.GetBaseException().Message);
+        }
+        finally
+        {
+            ExportButton.IsEnabled = true;
+        }
+    }
+
+    private void ExportTranscriptClick(object sender, RoutedEventArgs e)
+    {
+        if (ReplayList.SelectedItem is not ReplayListItem item) return;
+        var session = ReplaySession.Load(Path.Combine(item.Path, "session.json"));
+        if (session == null) return;
+
+        var output = Path.Combine(item.Path, "transcript.md");
+        File.WriteAllText(output, session.BuildTranscript());
+        Log("文本已导出: " + output);
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(output) { UseShellExecute = true });
+    }
+
+    private void OnClosing(object? sender, CancelEventArgs e)
+    {
+        if (!_running) return;
+        _loopCts?.Cancel();
+        foreach (var slot in _slots)
+        {
+            slot.Bot?.Stop();
+            slot.Bot?.SaveReplay();
+        }
+    }
+}
+
+public sealed class ReplayListItem
+{
+    public required string Path { get; init; }
+    public required string Name { get; init; }
+    public bool HasSession { get; init; }
+    public string Display => HasSession ? Name : Name + "（不完整）";
+}
+
+/// <summary>用量页表格的一行。</summary>
+public sealed class UsageRow
+{
+    public string SlotName { get; init; } = string.Empty;
+    public string ModelName { get; init; } = string.Empty;
+    public string CallsText { get; init; } = string.Empty;
+    public string TokenText { get; init; } = string.Empty;
+    public string CostText { get; init; } = string.Empty;
+}

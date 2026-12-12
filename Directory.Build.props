@@ -1,0 +1,12 @@
+<Project>
+  <!--
+    工作区路径 C:\...编程\... 含连续点号，MSBuild 解析 $(MSBuildProjectExtensionsPath) 通配导入时会失败
+    （obj\*.csproj.*.props 通配符被路径中的 "..." 干扰）。因此把中间产物与输出目录重定向到
+    %LOCALAPPDATA%\RailwayTourBuild，避开该路径。构建产物仍在同一台机器上，不影响运行。
+  -->
+  <PropertyGroup>
+    <RailwayTourBuildRoot Condition="'$(RailwayTourBuildRoot)' == ''">$(LOCALAPPDATA)\RailwayTourBuild\</RailwayTourBuildRoot>
+    <BaseIntermediateOutputPath>$(RailwayTourBuildRoot)obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(RailwayTourBuildRoot)bin\$(MSBuildProjectName)\</BaseOutputPath>
+  </PropertyGroup>
+</Project>

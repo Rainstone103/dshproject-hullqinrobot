@@ -1,0 +1,567 @@
+using System.Text.Json;
+using RailwayTour.Core.Ai;
+using RailwayTour.Core.Automation;
+using RailwayTour.Core.Models;
+using RailwayTour.Core.Settings;
+using RailwayTour.Core.Usage;
+
+namespace RailwayTour.Core.Engine;
+
+/// <summary>卡坦岛机器人的配置。</summary>
+public sealed class CatanBotOptions
+{
+    public required string RoomId { get; init; }
+    public required ApiEndpoint Model { get; init; }
+    public required string Nickname { get; init; }
+    /// <summary>期望座位（0 = 自动挑第一个空位）。</summary>
+    public int Seat { get; init; }
+    public int ActionDelayMs { get; init; } = 900;
+    public int PollIntervalMs { get; init; } = 1200;
+    public string ReplayDirectory { get; init; } = string.Empty;
+    public string ActorKind { get; init; } = "AI";
+    /// <summary>房主开局时设置人数（0 = 不改）。</summary>
+    public int PlayerCount { get; init; }
+    /// <summary>房主开局时设置地图（空 = 不改）。</summary>
+    public string? MapSize { get; init; }
+}
+
+/// <summary>
+/// 卡坦岛的一个座位：读页面 → 决策 → 操作地图/按钮。
+///
+/// 与铁路最大的不同：
+///   - 建造要**点地图上的 SVG 坐标**（必须用真实鼠标事件，脚本 click 无效）；
+///   - 动作分散在按钮 + 地图两处；
+///   - 有开局放村庄/道路的免费阶段。
+/// </summary>
+public sealed class CatanBot : IGameBot
+{
+    private readonly CatanBotOptions _options;
+    private readonly Func<string, CancellationToken, Task<string>> _exec;
+    private readonly Func<double, double, CancellationToken, Task<bool>> _clickAt;
+    private readonly Func<string, Task> _log;
+    private readonly AiClient? _ai;
+
+    private readonly List<string> _history = new();
+    private readonly HashSet<int> _failedTargets = new();
+    private int _lastTargetCount = -1;
+    private bool _joined;
+    private bool _started;
+    private CatanSnapshot? _lastSnapshot;
+
+    /// <summary>上一次「等待/开局失败」的状态，用来避免重复刷同一行日志。</summary>
+    private string? _lastWaitingLog;
+
+    public CatanBot(
+        CatanBotOptions options,
+        Func<string, CancellationToken, Task<string>> exec,
+        Func<double, double, CancellationToken, Task<bool>> clickAt,
+        Func<string, Task> log,
+        AiClient? ai = null,
+        UsageLedger? ledger = null,
+        Action<UsageRecord>? onUsage = null)
+    {
+        _options = options;
+        _exec = exec;
+        _clickAt = clickAt;
+        _log = log;
+        _ai = ai ?? (ledger != null || onUsage != null ? new AiClient(ledger) { OnUsage = onUsage } : null);
+    }
+
+    public string Nickname => _options.Nickname;
+    public bool IsBusy { get; private set; }
+    public bool Stopped { get; private set; }
+
+    public void Stop() => Stopped = true;
+
+    /// <summary>卡坦岛暂时不写回放文件（铁路那套视频管线按「步」组织，ktd 需要另一套）。</summary>
+    public void SaveReplay() { }
+
+    public BotStatus? LastStatus => _lastSnapshot == null ? null : new BotStatus
+    {
+        MySeat = _lastSnapshot.MySeat,
+        PhaseText = _lastSnapshot.Phase switch
+        {
+            "Home" => "主页",
+            "Waiting" => "等待开局",
+            "SetupHouse" => "开局放村庄",
+            "SetupRoad" => "开局放道路",
+            "Playing" => _lastSnapshot.IsMyTurn ? "我的回合" : "等待对手",
+            "Finished" => "已结束",
+            _ => "运行中"
+        },
+        IsMyTurn = _lastSnapshot.IsMyTurn,
+        Score = _lastSnapshot.VictoryPoints,
+        OccupiedSeats = _lastSnapshot.Seats.Count(s => s.Occupied),
+        IsOwner = _lastSnapshot.IsOwner,
+        Finished = _lastSnapshot.Phase == "Finished"
+    };
+
+    /// <summary>推进一小步。UI 循环反复调用。</summary>
+    public async Task<bool> TickAsync(CancellationToken ct)
+    {
+        if (Stopped || IsBusy) return false;
+        IsBusy = true;
+        try
+        {
+            return await TickCoreAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    private async Task<bool> TickCoreAsync(CancellationToken ct)
+    {
+        var probe = await ProbeAsync(ct);
+        if (probe == null)
+        {
+            await Task.Delay(_options.PollIntervalMs, ct);
+            return false;
+        }
+
+        _lastSnapshot = probe.ToSnapshot();
+
+        // ---------- 进房间 ----------
+        if (probe.Phase == "Home" || string.IsNullOrEmpty(probe.RoomId))
+        {
+            await _exec(CatanScripts.EnterRoom(_options.RoomId), ct);
+            await _log($"[{_options.Nickname}] 进入房间 {_options.RoomId}");
+            await Task.Delay(2500, ct);
+            return true;
+        }
+
+        // ---------- 入座 ----------
+        if (!_joined && probe.MySeat == 0)
+        {
+            await _exec(CatanScripts.SetNickname(_options.Nickname), ct);
+
+            var seat = _options.Seat > 0 ? _options.Seat : probe.JoinableSeats.FirstOrDefault();
+            if (seat > 0)
+            {
+                var raw = await _exec(CatanScripts.SitDown(seat), ct);
+                await _log($"[{_options.Nickname}] 入座 {seat}: {ResultText(raw)}");
+                if (IsOk(raw)) _joined = true;
+            }
+            else
+            {
+                await _log($"[{_options.Nickname}] 没有空位，等待");
+            }
+            await Task.Delay(1500, ct);
+            return true;
+        }
+
+        if (probe.MySeat > 0) _joined = true;
+
+        // ---------- 房主配置 + 开局 ----------
+        if (!_started && probe.IsOwner && probe.Phase is "Waiting" or "Unknown")
+        {
+            // 先读当前配置，确认人数真的改过来了再开局。
+            // （radio 点击有时不触发 React onChange，盲目点开始会一直失败）
+            var cfgRaw = await _exec(CatanScripts.ReadConfig(), ct);
+            var curPlayers = ParseIntField(cfgRaw, "players");
+            var occupied = probe.Seats.Count(s => s.Occupied);
+
+            if (_options.PlayerCount > 0 && curPlayers != _options.PlayerCount)
+            {
+                var raw = await _exec(CatanScripts.SetPlayerCount(_options.PlayerCount), ct);
+                await _log($"[{_options.Nickname}] 人数设为 {_options.PlayerCount}（当前 {curPlayers}）: {ResultText(raw)}");
+                await Task.Delay(800, ct);
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(_options.MapSize))
+            {
+                var raw = await _exec(CatanScripts.SetMap(_options.MapSize!), ct);
+                await _log($"[{_options.Nickname}] 地图设为 {_options.MapSize}: {ResultText(raw)}");
+                await Task.Delay(600, ct);
+            }
+
+            // 人数够了才开局；不够就等其他人（含异地玩家）进来
+            var need = _options.PlayerCount > 0 ? _options.PlayerCount : curPlayers;
+            if (need > 0 && occupied < need)
+            {
+                // 每次只说一次，别刷屏
+                if (_lastWaitingLog != $"wait:{occupied}/{need}")
+                {
+                    _lastWaitingLog = $"wait:{occupied}/{need}";
+                    await _log($"[{_options.Nickname}] 等待玩家：已坐 {occupied}/{need} 人（纯 AI 就再加 AI）");
+                }
+                await Task.Delay(_options.PollIntervalMs, ct);
+                return false;
+            }
+
+            // 同一状态下不要反复点开始游戏：按钮不可用说明人数/配置没到位，
+            // 盲目重试只会把日志刷满。
+            if (_lastWaitingLog == "start-failed")
+            {
+                await Task.Delay(_options.PollIntervalMs, ct);
+                return false;
+            }
+
+            var start = await _exec(CatanScripts.StartGame(), ct);
+            await _log($"[{_options.Nickname}] 开始游戏（{occupied}/{need} 人）: {ResultText(start)}");
+            if (IsOk(start))
+            {
+                _started = true;
+                _lastWaitingLog = null;
+            }
+            else
+            {
+                _lastWaitingLog = "start-failed";
+            }
+            await Task.Delay(2500, ct);
+            return true;
+        }
+
+        if (probe.Phase is "SetupHouse" or "SetupRoad" or "Playing") _started = true;
+
+        // ---------- 开局免费放置 ----------
+        if (probe.Phase is "SetupHouse" or "SetupRoad")
+        {
+            if (!probe.IsMyTurn)
+            {
+                await Task.Delay(_options.PollIntervalMs, ct);
+                return false;
+            }
+            return await HandleSetupAsync(probe, ct);
+        }
+
+        // ---------- 正常回合 ----------
+        if (probe.Phase == "Playing")
+        {
+            if (!probe.IsMyTurn)
+            {
+                await Task.Delay(_options.PollIntervalMs, ct);
+                return false;
+            }
+            return await PlayTurnAsync(probe, ct);
+        }
+
+        await Task.Delay(_options.PollIntervalMs, ct);
+        return false;
+    }
+
+    // ---------------------------------------------------------------- 探测
+
+    private async Task<CatanProbeResult?> ProbeAsync(CancellationToken ct)
+    {
+        var raw = await _exec(CatanProbe.ProbeScript, ct);
+        var parsed = CatanProbeResult.Parse(raw);
+        if (parsed == null)
+            await _log($"[{_options.Nickname}] 探测返回无法解析: {Trim(raw, 160)}");
+        return parsed;
+    }
+
+    // ---------------------------------------------------------------- 开局放置
+
+    private async Task<bool> HandleSetupAsync(CatanProbeResult probe, CancellationToken ct)
+    {
+        var snap = probe.ToSnapshot();
+        ResetFailuresIfMapChanged(snap);
+
+        var action = await DecideAsync(snap, ct);
+        if (action == null)
+        {
+            await Task.Delay(_options.PollIntervalMs, ct);
+            return false;
+        }
+
+        if (action.Op is CatanOp.PutHouse or CatanOp.PutRoad)
+            return await PlaceAtAsync(probe, action.TargetIndex, action, ct);
+
+        await Task.Delay(_options.PollIntervalMs, ct);
+        return false;
+    }
+
+    // ---------------------------------------------------------------- 正常回合
+
+    /// <summary>
+    /// 移动强盗。掷出 7 之后必须做，否则页面一直停在「等待你移动强盗」。
+    /// 优先挪到别人村庄/城市多、且自己不在的地块。
+    /// </summary>
+    private async Task<bool> MoveRobberAsync(CancellationToken ct)
+    {
+        var raw = await _exec(CatanScripts.RobberTargets(), ct);
+        var targets = ParseTargets(raw);
+        if (targets.Count == 0)
+        {
+            await _log($"[{_options.Nickname}] 强盗：没有可移动的地块");
+            await Task.Delay(_options.PollIntervalMs, ct);
+            return false;
+        }
+
+        // 简单策略：按顺序挑一个（地块上别人建筑越多越好，探测没暴露这个信息时就用第一个）
+        var pick = targets[0];
+        var moved = await _clickAt(pick.X, pick.Y, ct);
+        await _log($"[{_options.Nickname}] 移动强盗 → 地块 {pick.Tile} ({(int)pick.X},{(int)pick.Y}) → {(moved ? "已点击" : "点击失败")}");
+
+        if (!moved) return false;
+
+        await Task.Delay(700, ct);
+
+        // 移完强盗可能要选一个玩家抢牌，有确认框就点掉
+        await ExecOkAsync(CatanScripts.ConfirmDialog(), ct);
+        await Task.Delay(500, ct);
+
+        var after = await ProbeAsync(ct);
+        if (after != null && !after.StatusText.Contains("移动强盗", StringComparison.Ordinal))
+        {
+            await _log($"[{_options.Nickname}] 强盗已移动：{after.StatusText}");
+            return true;
+        }
+        return false;
+    }
+
+    private readonly record struct MapTarget(int Index, string Tile, double X, double Y);
+
+    private static List<MapTarget> ParseTargets(string? json)
+    {
+        var list = new List<MapTarget>();
+        if (string.IsNullOrWhiteSpace(json)) return list;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("targets", out var arr)) return list;
+            foreach (var t in arr.EnumerateArray())
+            {
+                var x = t.TryGetProperty("x", out var xe) ? xe.GetDouble() : 0;
+                var y = t.TryGetProperty("y", out var ye) ? ye.GetDouble() : 0;
+                var i = t.TryGetProperty("i", out var ie) ? ie.GetInt32() : list.Count;
+                var tile = t.TryGetProperty("tile", out var te) ? te.GetString() ?? "" : "";
+                list.Add(new MapTarget(i, tile, x, y));
+            }
+        }
+        catch (JsonException)
+        {
+            // 解析不了就当没目标
+        }
+        return list;
+    }
+
+    private async Task<bool> PlayTurnAsync(CatanProbeResult probe, CancellationToken ct)
+    {
+        var snap = probe.ToSnapshot();
+        ResetFailuresIfMapChanged(snap);
+
+        // 掷出 7 会进入「等待你移动强盗」。不处理就会永远卡在这一步
+        // （AI 只会一直掷骰子/结束回合，牌永远长不起来）。
+        if (probe.StatusText.Contains("移动强盗", StringComparison.Ordinal) ||
+            probe.StatusText.Contains("放置强盗", StringComparison.Ordinal))
+        {
+            return await MoveRobberAsync(ct);
+        }
+
+        var action = await DecideAsync(snap, ct);
+        if (action == null)
+        {
+            await Task.Delay(_options.PollIntervalMs, ct);
+            return false;
+        }
+
+        await _log($"[{_options.Nickname}] 决策 → {action}");
+
+        var ok = false;
+
+        switch (action.Op)
+        {
+            case CatanOp.RollDice:
+                ok = await ExecOkAsync(CatanScripts.RollDice(), ct);
+                break;
+
+            case CatanOp.EndTurn:
+                ok = await ExecOkAsync(CatanScripts.EndTurn(), ct);
+                if (ok)
+                {
+                    await Task.Delay(600, ct);
+                    await ExecOkAsync(CatanScripts.ConfirmDialog(), ct);
+                }
+                break;
+
+            case CatanOp.BuyDevCard:
+                ok = await ExecOkAsync(CatanScripts.BuyDevCard(), ct);
+                break;
+
+            case CatanOp.BuyHouse:
+            case CatanOp.BuyCity:
+            case CatanOp.BuyRoad:
+            {
+                var what = action.Op switch
+                {
+                    CatanOp.BuyHouse => "house",
+                    CatanOp.BuyCity => "city",
+                    _ => "road"
+                };
+                var entered = await ExecOkAsync(CatanScripts.EnterBuildMode(what), ct);
+                if (entered)
+                {
+                    await Task.Delay(700, ct);
+                    // 进入建造模式后地图上的可放置点会变，重新探测
+                    var fresh = await ProbeAsync(ct);
+                    ok = fresh != null && await PlaceAtAsync(fresh, action.TargetIndex, action, ct);
+                }
+                break;
+            }
+
+            case CatanOp.PutHouse:
+            case CatanOp.PutRoad:
+                ok = await PlaceAtAsync(probe, action.TargetIndex, action, ct);
+                break;
+
+            case CatanOp.Trade:
+                ok = await ExecOkAsync(CatanScripts.OpenTrade(), ct);
+                break;
+        }
+
+        if (ok)
+        {
+            _history.Add($"{DateTime.Now:HH:mm:ss} {action}");
+            if (_history.Count > 40) _history.RemoveAt(0);
+        }
+        else if (action.TargetIndex is { } ti)
+        {
+            _failedTargets.Add(ti);
+        }
+
+        await Task.Delay(_options.ActionDelayMs, ct);
+        return ok;
+    }
+
+    // ---------------------------------------------------------------- 点地图
+
+    /// <summary>
+    /// 在指定索引的目标上做一次真实点击。
+    /// 卡坦岛的地图元素必须用鼠标事件，脚本 .click() 对 SVG 无效。
+    /// </summary>
+    private async Task<bool> PlaceAtAsync(
+        CatanProbeResult probe,
+        int? targetIndex,
+        CatanAction action,
+        CancellationToken ct)
+    {
+        var targets = probe.PlaceTargets;
+        if (targets.Count == 0)
+        {
+            await _log($"[{_options.Nickname}] 没有可放置的目标");
+            return false;
+        }
+
+        var idx = targetIndex ?? 0;
+        if (idx < 0 || idx >= targets.Count)
+        {
+            await _log($"[{_options.Nickname}] 目标索引 {idx} 越界（共 {targets.Count} 个），改用 0");
+            idx = 0;
+        }
+
+        var t = targets[idx];
+        var clicked = await _clickAt(t.X, t.Y, ct);
+        await _log($"[{_options.Nickname}] 点地图 [{idx}] ({t.X},{t.Y}) → {(clicked ? "已点击" : "点击失败")}");
+        await Task.Delay(900, ct);
+
+        var after = await ProbeAsync(ct);
+        if (after == null) return false;
+
+        var changed = after.Phase != probe.Phase ||
+                      after.Resources.Total != probe.Resources.Total ||
+                      after.Buildings.Villages.Count != probe.Buildings.Villages.Count ||
+                      after.Buildings.Cities.Count != probe.Buildings.Cities.Count ||
+                      after.Buildings.Roads.Count != probe.Buildings.Roads.Count ||
+                      after.IsMyTurn != probe.IsMyTurn;
+
+        if (changed)
+        {
+            await _log($"[{_options.Nickname}] 放置成功：{probe.Phase} → {after.Phase}");
+            _lastSnapshot = after.ToSnapshot();
+            return true;
+        }
+
+        await _log($"[{_options.Nickname}] 放置没生效（阶段仍是 {after.Phase}）");
+        return false;
+    }
+
+    // ---------------------------------------------------------------- 决策
+
+    private async Task<CatanAction?> DecideAsync(CatanSnapshot snap, CancellationToken ct)
+    {
+        // 本地算法：不联网、不花钱
+        if (LocalBrain.IsLocal(_options.Model))
+        {
+            var local = CatanBrain.Decide(snap, _failedTargets);
+            if (local != null)
+                await _log($"[{_options.Nickname}] 本地算法 → {local}（{local.Reasoning}）");
+            return local;
+        }
+
+        if (_ai == null)
+        {
+            await _log($"[{_options.Nickname}] 没有 AI 客户端，改用本地算法");
+            return CatanBrain.Decide(snap, _failedTargets);
+        }
+
+        var userPrompt = CatanPromptBuilder.BuildUserPrompt(snap, _history);
+        // AiClient 自己会把用量记进 ledger / 回调 onUsage
+        var reply = await _ai.ChatAsync(_options.Model, CatanPromptBuilder.SystemPrompt, userPrompt, ct, "卡坦岛决策");
+
+        if (reply.Success)
+        {
+            var action = CatanAction.Parse(reply.Content ?? string.Empty);
+            if (action != null)
+            {
+                if (string.IsNullOrWhiteSpace(action.Reasoning))
+                    action.Reasoning = Trim(reply.Content, 300);
+                await _log($"[{_options.Nickname}] AI → {action}（{action.Reasoning}）");
+                return action;
+            }
+            await _log($"[{_options.Nickname}] AI 输出无法解析 → 本地算法接管");
+        }
+        else
+        {
+            await _log($"[{_options.Nickname}] AI 调用失败: {reply.Error} → 本地算法接管");
+        }
+
+        return CatanBrain.Decide(snap, _failedTargets);
+    }
+
+    // ---------------------------------------------------------------- 工具
+
+    private void ResetFailuresIfMapChanged(CatanSnapshot snap)
+    {
+        if (snap.PlaceTargets.Count == _lastTargetCount) return;
+        _failedTargets.Clear();
+        _lastTargetCount = snap.PlaceTargets.Count;
+    }
+
+    private async Task<bool> ExecOkAsync(string script, CancellationToken ct)
+    {
+        var raw = await _exec(script, ct);
+        return IsOk(raw);
+    }
+
+    private static bool IsOk(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        return raw.Contains("\"ok\":true", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>从脚本返回的 JSON 里抠一个整数字段。</summary>
+    private static int ParseIntField(string? raw, string field)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return 0;
+        var m = System.Text.RegularExpressions.Regex.Match(
+            raw, "\"" + System.Text.RegularExpressions.Regex.Escape(field) + "\"\\s*:\\s*(\\d+)");
+        return m.Success && int.TryParse(m.Groups[1].Value, out var v) ? v : 0;
+    }
+
+    private static string ResultText(string? raw) => Trim(raw, 120);
+
+    private static string Trim(string? s, int max)
+    {
+        if (string.IsNullOrEmpty(s)) return string.Empty;
+        s = s.Replace("\r", " ").Replace("\n", " ").Trim();
+        return s.Length <= max ? s : s[..max] + "…";
+    }
+}

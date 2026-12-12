@@ -1,0 +1,109 @@
+namespace RailwayTour.Core.Games;
+
+/// <summary>支持的游戏模式。</summary>
+public enum GameKind
+{
+    /// <summary>卡坦岛（尚未实现，仅占位）。</summary>
+    Catan = 0,
+    /// <summary>铁路环游 · 经典（美国版）。</summary>
+    RailwayUs,
+    /// <summary>铁路环游 · 欧洲版。</summary>
+    RailwayEu
+}
+
+/// <summary>一个游戏模式的元数据：地址、牌组选项、是否已实现。</summary>
+public sealed class GameProfile
+{
+    public required GameKind Kind { get; init; }
+    public required string DisplayName { get; init; }
+    public required string BaseUrl { get; init; }
+
+    /// <summary>房主开局时可选的牌组（空表示该游戏无此选项）。</summary>
+    public IReadOnlyList<string> DeckOptions { get; init; } = Array.Empty<string>();
+
+    /// <summary>可选人数。</summary>
+    public IReadOnlyList<int> PlayerCounts { get; init; } = new[] { 2, 3, 4, 5 };
+
+    /// <summary>是否已实现自动化。</summary>
+    public bool Implemented { get; init; } = true;
+
+    /// <summary>未实现时的说明。</summary>
+    public string? Note { get; init; }
+
+    /// <summary>房间号最大长度。超过这个长度服务器会返回 404，所以入口处就要拦住。</summary>
+    public const int MaxRoomIdLength = 8;
+
+    /// <summary>
+    /// 校验房间号。返回 null 表示合法，否则返回给用户看的原因。
+    ///
+    /// 站点自己生成的房间号是「几个小写字母 + 数字」（如 a7k3f9），
+    /// 且前端只保留 [a-zA-Z0-9]，所以这里也只放行字母数字。
+    /// </summary>
+    public static string? ValidateRoomId(string? roomId)
+    {
+        var s = (roomId ?? string.Empty).Trim();
+        if (s.Length == 0) return "请填写房间号";
+        if (s.Length > MaxRoomIdLength) return $"房间号最多 {MaxRoomIdLength} 位，当前 {s.Length} 位";
+
+        foreach (var c in s)
+        {
+            if (c > 127) return "房间号只能是字母或数字，不能包含中文或符号";
+            if (!char.IsLetterOrDigit(c)) return "房间号只能是字母或数字";
+        }
+
+        return null;
+    }
+
+    /// <summary>把用户输入清理成合法房间号（去掉中文/符号，截到 8 位）。</summary>
+    public static string SanitizeRoomId(string? roomId)
+    {
+        var sb = new System.Text.StringBuilder();
+        foreach (var c in (roomId ?? string.Empty).Trim())
+        {
+            if (c > 127 || !char.IsLetterOrDigit(c)) continue;
+            sb.Append(c);
+            if (sb.Length >= MaxRoomIdLength) break;
+        }
+        return sb.ToString();
+    }
+
+    public string RoomUrl(string roomId) => $"{BaseUrl.TrimEnd('/')}/{roomId}";
+
+    public override string ToString() => DisplayName;
+
+    public static readonly GameProfile Catan = new()
+    {
+        Kind = GameKind.Catan,
+        DisplayName = "卡坦岛",
+        BaseUrl = "https://game.hullqin.cn/ktd",
+        Implemented = true,
+        Note = "卡坦岛：修村庄/城市/道路要花资源，建造靠点地图。",
+        PlayerCounts = new[] { 2, 3, 4, 5, 6, 7, 8 }
+    };
+
+    public static readonly GameProfile RailwayUs = new()
+    {
+        Kind = GameKind.RailwayUs,
+        DisplayName = "铁路环游 · 经典",
+        BaseUrl = "https://game.hullqin.cn/tlhy",
+        DeckOptions = new[] { "基础", "1910", "超级游戏", "大都市" }
+    };
+
+    public static readonly GameProfile RailwayEu = new()
+    {
+        Kind = GameKind.RailwayEu,
+        DisplayName = "铁路环游 · 欧洲",
+        BaseUrl = "https://game.hullqin.cn/tlhyoz",
+        DeckOptions = new[] { "欧洲基础版", "欧洲扩展", "大欧洲", "欧洲大都市" }
+    };
+
+    public static IReadOnlyList<GameProfile> All { get; } = new[] { RailwayUs, RailwayEu, Catan };
+
+    public static GameProfile FromKind(GameKind kind) =>
+        All.FirstOrDefault(p => p.Kind == kind) ?? RailwayUs;
+
+    public static GameProfile FromVariant(string? variant) =>
+        string.Equals(variant, "eu", StringComparison.OrdinalIgnoreCase) ? RailwayEu
+        : string.Equals(variant, "ktd", StringComparison.OrdinalIgnoreCase) ? Catan
+        : RailwayUs;
+}

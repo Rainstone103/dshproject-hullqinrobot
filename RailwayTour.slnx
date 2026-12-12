@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/RailwayTour.App/RailwayTour.App.csproj" />
+    <Project Path="src/RailwayTour.Core/RailwayTour.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/RailwayTour.Tests/RailwayTour.Tests.csproj" />
+  </Folder>
+</Solution>
