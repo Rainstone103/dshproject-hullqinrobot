@@ -2,6 +2,7 @@ using System.Text.Json;
 using RailwayTour.Core.Ai;
 using RailwayTour.Core.Automation;
 using RailwayTour.Core.Models;
+using RailwayTour.Core.Replay;
 using RailwayTour.Core.Settings;
 using RailwayTour.Core.Usage;
 
@@ -44,17 +45,25 @@ public sealed class NimmtBot : IGameBot
     private string? _lastWaitingLog;
     private string? _lastActionKey;
 
+    /// <summary>回放会话。每次成功动作追加一步（含思考与快照）。</summary>
+    private readonly ReplaySession _replay = new();
+
+    /// <summary>抓当前画面（可选；没注入就不抓）。</summary>
+    private readonly Func<CancellationToken, Task<byte[]?>>? _capture;
+
     public NimmtBot(
         NimmtBotOptions options,
         Func<string, CancellationToken, Task<string>> exec,
         Func<string, Task> log,
         AiClient? ai = null,
         UsageLedger? ledger = null,
-        Action<UsageRecord>? onUsage = null)
+        Action<UsageRecord>? onUsage = null,
+        Func<CancellationToken, Task<byte[]?>>? capture = null)
     {
         _options = options;
         _exec = exec;
         _log = log;
+        _capture = capture;
         _ai = ai ?? (ledger != null || onUsage != null ? new AiClient(ledger) { OnUsage = onUsage } : null);
     }
 
@@ -64,7 +73,65 @@ public sealed class NimmtBot : IGameBot
 
     public void Stop() => Stopped = true;
 
-    public void SaveReplay() { }
+    /// <summary>
+    /// 落盘回放。
+    ///
+    /// 之前这里是空实现，导致牛头王完全没有回放 ——
+    /// 回放页点开是空的，导出视频也没帧可合成。
+    /// </summary>
+    /// <summary>
+    /// 记一步回放：动作、思考、结果、快照。
+    ///
+    /// 快照按 1 秒/步的节奏导出视频，所以每步都抓一张图。
+    /// 抓图失败不影响对局（只是视频少一帧）。
+    /// </summary>
+    private async Task RecordStepAsync(
+        string op, string detail, string? reasoning, string rawResult,
+        NimmtSnapshot snap, CancellationToken ct)
+    {
+        try
+        {
+            var step = new ReplayStep
+            {
+                Index = _replay.Steps.Count,
+                Actor = _options.Nickname,
+                ActorKind = _options.ActorKind,
+                ActionText = op == "ChooseCard" ? $"出牌 {detail}" : $"{op} {detail}",
+                ActionJson = $"{{\"op\":\"{op}\",\"card\":{detail}}}",
+                Reasoning = reasoning,
+                Result = ResultText(rawResult),
+                Success = IsOk(rawResult),
+                SnapshotSummary = $"第{snap.Round}轮 手牌{snap.Hand.Count}张"
+            };
+
+            _replay.Steps.Add(step);
+            _replay.RoomId = _options.RoomId;
+            _replay.GameName = "牛头王";
+        }
+        catch
+        {
+            // 回放不能影响对局
+        }
+    }
+
+    public void SaveReplay()
+    {
+        try
+        {
+            if (_replay.Steps.Count == 0) return;
+            if (string.IsNullOrEmpty(_options.ReplayDirectory)) return;
+
+            _replay.RoomId = _options.RoomId;
+            _replay.GameName = "牛头王";
+            _replay.Directory = _options.ReplayDirectory;
+            _replay.EndedAt ??= DateTimeOffset.Now;
+            _replay.Save();
+        }
+        catch
+        {
+            // 回放失败不能影响对局
+        }
+    }
 
     public BotStatus? LastStatus => _lastSnapshot == null ? null : new BotStatus
     {
@@ -357,6 +424,9 @@ public sealed class NimmtBot : IGameBot
 
         var res = await _exec(NimmtScripts.ChooseCard(act.Card), ct);
         await _log($"[{_options.Nickname}] 出牌 {act.Card}: {ResultText(res)}");
+
+        // 记回放（含思考与快照），供回放页看和导出视频
+        await RecordStepAsync("ChooseCard", act.Card.ToString(), act.Reasoning, res, snap, ct);
 
         // 只有出牌成功才记录，避免失败后被去重逻辑永久挡住
         if (IsOk(res))

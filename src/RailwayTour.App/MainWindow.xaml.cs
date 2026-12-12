@@ -35,6 +35,9 @@ public sealed class BrowserSlot : INotifyPropertyChanged
     public Window? HostWindow { get; set; }
     public Window? ViewWindow { get; set; }
 
+    /// <summary>这个窗口的连续录屏器（开局启动，停止时合成视频）。</summary>
+    public RailwayTour.Core.Replay.ScreenRecorder? Recorder { get; set; }
+
     public string DisplayName => Browser.DisplayName;
     public string UserAgent => Browser.UserAgent;
     public bool IsAi => Role == BotRole.Ai;
@@ -863,6 +866,9 @@ public partial class MainWindow : Window
             // 每个窗口用它自己选的模型；没选就退回设置页的默认
             var model = ais[i].SelectedModel ?? _settings.NpcModel(ais.Count > 1 ? i : 0);
             ais[i].Bot = CreateBot(ais[i], ais[i].DisplayName, "AI", model);
+
+            // 连续录屏：从开局一直录到停止，比「每步一张」真实得多
+            StartRecording(ais[i]);
         }
 
         // 开局后锁定模型选择
@@ -878,6 +884,56 @@ public partial class MainWindow : Window
         {
             Log($"[循环] 已在运行，{botCount} 个 Bot");
         }
+    }
+
+    /// <summary>
+    /// 给一个窗口启动连续录屏。
+    ///
+    /// 帧写到「局目录 / 角色 / frames」，停止时合成「局目录 / 角色 / replay.mp4」。
+    /// 抓图失败（页面跳转等）只丢那一帧，不中断录制。
+    /// </summary>
+    private void StartRecording(BrowserSlot slot)
+    {
+        if (!_settings.CaptureSnapshots) return;
+        if (slot.Recorder != null) return;
+
+        try
+        {
+            // 目录名必须带序号。
+            // 昵称规则是「1 个=AI，2 个=AI/ai」——在 Windows 上 AI 和 ai 是**同一个目录**
+            // （大小写不敏感），两个窗口的帧会互相覆盖，回放只剩一个窗口。
+            var roleDir = slot.IsAi ? "AI" : "Player";
+            var slotIndex = _slots.IndexOf(slot);
+            var baseDir = !string.IsNullOrEmpty(_activeReplay?.Directory)
+                ? _activeReplay!.Directory
+                : Path.Combine(_replayRoot, DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+
+            var frameDir = Path.Combine(baseDir, $"{roleDir}{slotIndex + 1}", "frames");
+            Directory.CreateDirectory(frameDir);
+
+            var recorder = new RailwayTour.Core.Replay.ScreenRecorder(
+                ct => slot.Browser.CapturePngAsync(ct),
+                frameDir,
+                _settings.RecordIntervalMs);
+
+            recorder.Start();
+            slot.Recorder = recorder;
+            Log($"[{slot.DisplayName}] 开始录屏（每 {_settings.RecordIntervalMs}ms 一帧）");
+        }
+        catch (Exception ex)
+        {
+            Log($"[{slot.DisplayName}] 录屏启动失败: {ex.GetBaseException().Message}");
+        }
+    }
+
+    /// <summary>把显示名变成安全的文件名（去掉路径非法字符）。</summary>
+    private static string MakeSafeFileName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return "slot";
+        var invalid = Path.GetInvalidFileNameChars();
+        var chars = name.Select(c => invalid.Contains(c) ? '_' : c).ToArray();
+        var s = new string(chars).Trim();
+        return s.Length == 0 ? "slot" : s;
     }
 
     private IGameBot CreateBot(BrowserSlot slot, string nickname, string kind, ApiEndpoint model)
@@ -923,7 +979,8 @@ public partial class MainWindow : Window
                 LogAsync,
                 ai: new AiClient(ledger) { OnUsage = OnUsage },
                 ledger,
-                OnUsage);
+                OnUsage,
+                capture: ct => slot.Browser.CapturePngAsync(ct));
         }
 
         // ---------- 牛头王：另一套规则，动作是点手牌 ----------
@@ -949,7 +1006,8 @@ public partial class MainWindow : Window
                 LogAsync,
                 ai: new AiClient(ledger) { OnUsage = OnUsage },
                 ledger,
-                OnUsage);
+                OnUsage,
+                capture: ct => slot.Browser.CapturePngAsync(ct));
         }
 
         // ---------- 铁路环游 ----------
@@ -1067,10 +1125,62 @@ public partial class MainWindow : Window
         _loopCts = null;
         StartButton.Content = "开始";
 
+        // 先把所有窗口的录屏停掉、收集帧，再统一拼成一个视频。
+        // 逐个窗口各导一个视频没法对时间，拼在一起才看得出「这一刻谁在干什么」。
+        var recorded = new List<RailwayTour.Core.Replay.SlotFrames>();
+        string? videoDir = null;
+
+        foreach (var slot in _slots)
+        {
+            if (slot.Recorder == null) continue;
+            try
+            {
+                var frames = await slot.Recorder.StopAsync();
+                if (frames.Count > 0)
+                    recorded.Add(new RailwayTour.Core.Replay.SlotFrames(slot.DisplayName, frames));
+
+                videoDir ??= Path.GetDirectoryName(slot.Recorder.FrameDirectory);
+                Log($"[{slot.DisplayName}] 录屏停止，{frames.Count} 帧");
+            }
+            catch (Exception ex)
+            {
+                Log($"[{slot.DisplayName}] 录屏停止失败: {ex.GetBaseException().Message}");
+            }
+        }
+
+        if (recorded.Count > 0 && videoDir != null)
+        {
+            try
+            {
+                var mp4 = Path.Combine(videoDir, "replay.mp4");
+                var frames = recorded.Max(r => r.Frames.Count);
+                Log($"正在拼接 {recorded.Count} 个窗口的录屏（{frames} 帧）…");
+
+                var video = await Task.Run(() => RailwayTour.Core.Replay.VideoCollage.Compose(
+                    recorded, mp4, _settings.ReplayWidth, _settings.ReplayHeight, _settings.ReplayStepMs));
+
+                if (video != null)
+                    Log($"录屏已合成: {Path.GetFileName(video)}（{recorded.Count} 窗口 / {frames} 帧）");
+                else
+                    Log("录屏帧数不足，未合成视频");
+            }
+            catch (Exception ex)
+            {
+                Log("录屏合成失败: " + ex.GetBaseException().Message);
+            }
+        }
+
         foreach (var slot in _slots)
         {
             slot.Bot?.Stop();
             slot.Bot?.SaveReplay();
+
+            if (slot.Recorder != null)
+            {
+                slot.Recorder.Dispose();
+                slot.Recorder = null;
+            }
+
             slot.ViewWindow?.Hide();
             await slot.Browser.DisposeAsync();
             slot.HostWindow?.Close();
@@ -1375,12 +1485,15 @@ public partial class MainWindow : Window
         var items = new List<ReplayListItem>();
         foreach (var dir in Directory.GetDirectories(_replayRoot))
         {
-            var sessionFile = Path.Combine(dir, "session.json");
+            // session.json 实际写在「每局目录 / 角色子目录（AI、ai、玩家）」下，
+            // 不在顶层。之前只在顶层找，所以每局都被标成「不完整」、
+            // 导出文本/视频也找不到会话（点了没反应）。
+            var sessionFile = FindSessionFile(dir);
             items.Add(new ReplayListItem
             {
-                Path = dir,
+                Path = sessionFile != null ? Path.GetDirectoryName(sessionFile)! : dir,
                 Name = Path.GetFileName(dir),
-                HasSession = File.Exists(sessionFile)
+                HasSession = sessionFile != null
             });
         }
 
@@ -1388,6 +1501,41 @@ public partial class MainWindow : Window
             .OrderByDescending(x => x.Name, StringComparer.Ordinal)
             .Take(MaxReplaySessions)
             .ToList();
+    }
+
+    /// <summary>
+    /// 找一局回放的 session.json。
+    ///
+    /// 它写在「局目录 / 角色子目录」下（AI、ai、玩家…），不在顶层，
+    /// 所以要往下看一层。有多个时优先 AI（主视角），其次任意。
+    /// </summary>
+    private static string? FindSessionFile(string sessionDir)
+    {
+        var top = Path.Combine(sessionDir, "session.json");
+        if (File.Exists(top)) return top;
+
+        try
+        {
+            var subs = Directory.GetDirectories(sessionDir);
+            // 优先 AI 视角
+            foreach (var sub in subs)
+            {
+                if (!string.Equals(Path.GetFileName(sub), "AI", StringComparison.OrdinalIgnoreCase)) continue;
+                var f = Path.Combine(sub, "session.json");
+                if (File.Exists(f)) return f;
+            }
+            foreach (var sub in subs)
+            {
+                var f = Path.Combine(sub, "session.json");
+                if (File.Exists(f)) return f;
+            }
+        }
+        catch
+        {
+            // 目录读不了就当没有
+        }
+
+        return null;
     }
 
     private void RefreshReplayClick(object sender, RoutedEventArgs e) => RefreshReplayList();
@@ -1482,6 +1630,13 @@ public sealed class ReplayListItem
     public required string Name { get; init; }
     public bool HasSession { get; init; }
     public string Display => HasSession ? Name : Name + "（不完整）";
+
+    /// <summary>
+    /// 覆写 ToString。
+    /// 界面用 DisplayMemberPath="Display" 显示，但无障碍工具（UIA）读的是 ToString()，
+    /// 不覆写就会读成类名 RailwayTour.App.ReplayListItem。
+    /// </summary>
+    public override string ToString() => Display;
 }
 
 /// <summary>用量页表格的一行。</summary>

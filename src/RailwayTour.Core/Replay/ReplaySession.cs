@@ -46,6 +46,12 @@ public sealed class ReplaySession
 
     public string RoomId { get; set; } = string.Empty;
 
+    /// <summary>
+    /// 游戏名（铁路环游 / 卡坦岛 / 牛头王）。
+    /// 之前导出的文本标题硬编码「铁路环游」，牛头王和卡坦岛也被写成铁路环游。
+    /// </summary>
+    public string GameName { get; set; } = "铁路环游";
+
     public DateTimeOffset StartedAt { get; set; } = DateTimeOffset.Now;
 
     public DateTimeOffset? EndedAt { get; set; }
@@ -91,7 +97,7 @@ public sealed class ReplaySession
     public string BuildTranscript()
     {
         var sb = new System.Text.StringBuilder();
-        sb.AppendLine($"# 《铁路环游》对局记录 房间 {RoomId}");
+        sb.AppendLine($"# 《{GameName}》对局记录 房间 {RoomId}");
         sb.AppendLine($"开始: {StartedAt:yyyy-MM-dd HH:mm:ss}  结束: {(EndedAt.HasValue ? EndedAt.Value.ToString("yyyy-MM-dd HH:mm:ss") : "-")}");
         if (!string.IsNullOrWhiteSpace(Result)) sb.AppendLine($"结果: {Result}");
         sb.AppendLine();

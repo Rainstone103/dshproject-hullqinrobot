@@ -150,7 +150,20 @@ public sealed class VideoComposer
                 Path.GetFileName(full),
                 Windows.Storage.CreationCollisionOption.ReplaceExisting);
 
-            var result = await composition.RenderToFileAsync(outFile);
+            // 必须显式给编码参数，否则 RenderToFileAsync 用默认高码率，
+            // 一分钟的录屏能到 70MB+（实测 47 帧 52MB）。
+            // 这里按「画面尺寸 + 2Mbps」编码，文字类画面足够清晰，体积降一个数量级。
+            var profile = Windows.Media.MediaProperties.MediaEncodingProfile.CreateMp4(
+                Windows.Media.MediaProperties.VideoEncodingQuality.HD720p);
+
+            if (profile.Video != null)
+            {
+                profile.Video.Bitrate = 2_000_000;   // 2 Mbps
+                profile.Video.FrameRate.Numerator = 10;
+                profile.Video.FrameRate.Denominator = 1;
+            }
+
+            var result = await composition.RenderToFileAsync(outFile, Windows.Media.Editing.MediaTrimmingPreference.Fast, profile);
             if (!File.Exists(full))
                 throw new InvalidOperationException($"MediaComposition 渲染失败: {result}");
         }

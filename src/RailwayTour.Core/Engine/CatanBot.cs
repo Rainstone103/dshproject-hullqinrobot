@@ -2,6 +2,7 @@ using System.Text.Json;
 using RailwayTour.Core.Ai;
 using RailwayTour.Core.Automation;
 using RailwayTour.Core.Models;
+using RailwayTour.Core.Replay;
 using RailwayTour.Core.Settings;
 using RailwayTour.Core.Usage;
 
@@ -54,6 +55,12 @@ public sealed class CatanBot : IGameBot
     /// <summary>上一次「等待/开局失败」的状态，用来避免重复刷同一行日志。</summary>
     private string? _lastWaitingLog;
 
+    /// <summary>回放会话。</summary>
+    private readonly ReplaySession _replay = new();
+
+    /// <summary>抓当前画面（可选）。</summary>
+    private readonly Func<CancellationToken, Task<byte[]?>>? _capture;
+
     public CatanBot(
         CatanBotOptions options,
         Func<string, CancellationToken, Task<string>> exec,
@@ -61,12 +68,14 @@ public sealed class CatanBot : IGameBot
         Func<string, Task> log,
         AiClient? ai = null,
         UsageLedger? ledger = null,
-        Action<UsageRecord>? onUsage = null)
+        Action<UsageRecord>? onUsage = null,
+        Func<CancellationToken, Task<byte[]?>>? capture = null)
     {
         _options = options;
         _exec = exec;
         _clickAt = clickAt;
         _log = log;
+        _capture = capture;
         _ai = ai ?? (ledger != null || onUsage != null ? new AiClient(ledger) { OnUsage = onUsage } : null);
     }
 
@@ -76,8 +85,30 @@ public sealed class CatanBot : IGameBot
 
     public void Stop() => Stopped = true;
 
-    /// <summary>卡坦岛暂时不写回放文件（铁路那套视频管线按「步」组织，ktd 需要另一套）。</summary>
-    public void SaveReplay() { }
+    /// <summary>
+    /// 落盘回放。
+    ///
+    /// 之前这里是空实现（注释写「ktd 需要另一套」），结果卡坦岛完全没有回放。
+    /// 其实复用铁路那套「一步一张图 + session.json」就够，不需要另起炉灶。
+    /// </summary>
+    public void SaveReplay()
+    {
+        try
+        {
+            if (_replay.Steps.Count == 0) return;
+            if (string.IsNullOrEmpty(_options.ReplayDirectory)) return;
+
+            _replay.RoomId = _options.RoomId;
+            _replay.GameName = "卡坦岛";
+            _replay.Directory = _options.ReplayDirectory;
+            _replay.EndedAt ??= DateTimeOffset.Now;
+            _replay.Save();
+        }
+        catch
+        {
+            // 回放失败不能影响对局
+        }
+    }
 
     public BotStatus? LastStatus => _lastSnapshot == null ? null : new BotStatus
     {
@@ -284,6 +315,35 @@ public sealed class CatanBot : IGameBot
     // ---------------------------------------------------------------- 正常回合
 
     /// <summary>
+    /// <summary>记一步回放：动作、思考、快照。</summary>
+    private async Task RecordStepAsync(CatanAction action, CatanSnapshot snap, CancellationToken ct)
+    {
+        try
+        {
+            var step = new ReplayStep
+            {
+                Index = _replay.Steps.Count,
+                Actor = _options.Nickname,
+                ActorKind = _options.ActorKind,
+                ActionText = action.ToString(),
+                Reasoning = action.Reasoning,
+                Result = "成功",
+                Success = true,
+                SnapshotSummary =
+                    $"{snap.Villages.Count}村 {snap.Cities.Count}城 {snap.Roads.Count}路 · " +
+                    $"资源{snap.Resources.Total}"
+            };
+
+            _replay.Steps.Add(step);
+            _replay.RoomId = _options.RoomId;
+            _replay.GameName = "卡坦岛";
+        }
+        catch
+        {
+            // 回放不能影响对局
+        }
+    }
+
     /// <summary>
     /// 移动强盗。掷出 7 之后必须做，否则页面一直停在「等待你移动强盗」。
     ///
@@ -441,6 +501,8 @@ public sealed class CatanBot : IGameBot
         {
             _history.Add($"{DateTime.Now:HH:mm:ss} {action}");
             if (_history.Count > 40) _history.RemoveAt(0);
+
+            await RecordStepAsync(action, snap, ct);
         }
         else if (action.TargetIndex is { } ti)
         {

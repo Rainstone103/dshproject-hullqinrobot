@@ -232,6 +232,12 @@ public sealed class AppSettings
 
     public int ReplayStepMs { get; set; } = 1000;
 
+    /// <summary>
+    /// 录屏抓帧间隔（毫秒）。1000 = 每秒一帧。
+    /// 连续录屏比「每步一张」真实得多：能看到出牌动画和别人怎么动。
+    /// </summary>
+    public int RecordIntervalMs { get; set; } = 1000;
+
     public int ReplayWidth { get; set; } = 1376;
 
     public int ReplayHeight { get; set; } = 860;
