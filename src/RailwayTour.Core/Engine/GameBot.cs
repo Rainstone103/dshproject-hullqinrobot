@@ -53,6 +53,18 @@ public sealed class GameBot : IGameBot
     private readonly List<ChatTurn> _history = new();
 
     /// <summary>
+    /// 我自己修过的路（routeId → 路线描述）。
+    ///
+    /// 页面探测拿不到「这条路是谁修的」，所以自己记账。
+    /// 这个信息必须告诉模型：否则它不知道进度，会重复规划
+    /// 或者以为某段还没修。
+    /// </summary>
+    private readonly Dictionary<int, string> _myRoutes = new();
+
+    /// <summary>车票计划是否已经写进笔记（开局规划一次，之后照做）。</summary>
+    private bool _planWritten;
+
+    /// <summary>
     /// 这个 AI 独立的上下文与临时笔记。
     ///
     /// 每个 Bot 实例一份，互不干扰；纯内存、不落盘，
@@ -627,7 +639,14 @@ public sealed class GameBot : IGameBot
                 //   2) 反复点上/下一条可修，直到 aria-pressed 落在目标路线
                 //   3) 点「XX 修建」确认
                 // 页面不响应「点地图路线」选中（脚本 click 和真实鼠标点击都试过，aria-pressed 不变）。
-                if (await ClaimRouteAsync(routeId, useColor, action, ct)) return true;
+                if (await ClaimRouteAsync(routeId, useColor, action, ct))
+                {
+                    // 记账：这条路是我修的。
+                    // 页面探测分不出归属，只能自己记，否则模型不知道进度。
+                    var r = snap.Routes.FirstOrDefault(x => x.Id == routeId);
+                    if (r != null) _myRoutes[routeId] = r.ToString();
+                    return true;
+                }
 
                 await _log($"  [{Options.Nickname}] 修路未成功，本轮改抽牌");
                 script = ActionScripts.TakeBlind();
@@ -737,7 +756,7 @@ public sealed class GameBot : IGameBot
             return null;
         }
 
-        var userPrompt = PromptBuilder.BuildUserPrompt(snap, _memory?.Turns ?? _history, _memory?.Notes, Options.DeckName);
+        var userPrompt = PromptBuilder.BuildUserPrompt(snap, _memory?.Turns ?? _history, _memory?.Notes, Options.DeckName, _myRoutes);
         var reply = await _ai.ChatAsync(Options.Model, PromptBuilder.SystemPrompt, userPrompt, ct);
 
         if (!reply.Success)
@@ -761,6 +780,78 @@ public sealed class GameBot : IGameBot
 
         if (string.IsNullOrWhiteSpace(action.Reasoning) && !string.IsNullOrWhiteSpace(reply.Content))
             action.Reasoning = Truncate(reply.Content!, 400);
+
+        // 修路必须落在车票规划里。
+        //
+        // 只靠提示词约束不可靠：模型看到一堆路线 id 仍会随手挑一个，
+        // 于是出现「修洛杉矶→拉斯维加斯」这种和车票不相干的路。
+        // 这里做一次硬校验：选了计划外的路就换成计划里最该修的那条。
+        action = await EnforceRoutePlanAsync(action, snap);
+
+        return action;
+    }
+
+    /// <summary>
+    /// 硬校验：修路必须落在「车票规划」上。
+    ///
+    /// 为什么需要它：提示词里已经写了「只在规划路径上选」，
+    /// 但模型看到 claimableRoutes 里有很多 id 时仍会随手挑一个，
+    /// 结果就是修了一条和车票毫不相干的路（用户截图反馈过）。
+    ///
+    /// 处理方式：
+    ///   · 模型选的 id 在规划里 → 放行
+    ///   · 不在规划里，但规划里有现在付得起的 → 换成规划里那条
+    ///   · 规划为空（还没抽票 / 都连通了）→ 放行，让模型自由发挥
+    /// </summary>
+    private async Task<GameAction> EnforceRoutePlanAsync(GameAction action, GameSnapshot snap)
+    {
+        if (action.Kind != ActionKind.ClaimRoute || action.RouteId == null)
+            return action;
+
+        // 先校验 id 是否真实存在（模型偶尔会编一个不存在的 id）
+        var exists = snap.Routes.Any(r => r.Id == action.RouteId.Value);
+        if (!exists)
+        {
+            await _log($"  [{Options.Nickname}] ⚠ 路线 #{action.RouteId} 不存在，改由规划决定");
+            action.RouteId = null;
+        }
+
+        var occupied = snap.OccupiedRouteIds.ToHashSet();
+        var plan = RoutePlanner.BuildPlan(snap)
+            .Where(p => !occupied.Contains(p.Route.Id))
+            .ToList();
+
+        if (plan.Count == 0)
+        {
+            // 没有规划：至少保证 id 合法，否则退化成不修
+            if (action.RouteId == null)
+            {
+                var any = snap.Routes.FirstOrDefault(r => !occupied.Contains(r.Id));
+                if (any != null) action.RouteId = any.Id;
+            }
+            return action;
+        }
+
+        if (action.RouteId == null)
+        {
+            var pick = RoutePlanner.PickNextRoute(snap, plan);
+            if (pick != null) action.RouteId = pick.Id;
+            return action;
+        }
+
+        var plannedIds = plan.Select(p => p.Route.Id).ToHashSet();
+        if (plannedIds.Contains(action.RouteId.Value)) return action;   // 合规
+
+        // 模型挑了计划外的路 → 换成规划里最该修的那条
+        var better = RoutePlanner.PickNextRoute(snap, plan);
+        if (better == null) return action;
+
+        var oldId = action.RouteId.Value;
+        action.RouteId = better.Id;
+
+        var why = plan.FirstOrDefault(p => p.Route.Id == better.Id);
+        var tag = why == null ? "" : $"（服务车票 {why.TicketText}）";
+        await _log($"  [{Options.Nickname}] ⚠ 路线 #{oldId} 不在车票规划里，改为 #{better.Id} {better}{tag}");
 
         return action;
     }

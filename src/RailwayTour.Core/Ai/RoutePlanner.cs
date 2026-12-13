@@ -33,8 +33,10 @@ public static class RoutePlanner
         var result = new List<PlanStep>();
         var seen = new HashSet<int>();
 
-        // 只规划还没完成的车票：两端已经有自己的连通路径就不必再管
-        var myNet = BuildGraph(snap, occupied, onlyMine: true);
+        // 只规划还没完成的车票：两端已经有**我自己的**连通路径就不必再管。
+        // 注意不能把「所有被占的路」都当自己的——对手的路不能算进我的网，
+        // 否则会误判车票已完成，于是完全不做规划。
+        var myNet = BuildMyGraph(snap);
 
         foreach (var ticket in snap.MyTickets)
         {
@@ -51,6 +53,114 @@ public static class RoutePlanner
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// 只由「我自己修的路」构成的图。
+    ///
+    /// 靠 OwnerSeat 判断归属（从 aria-label 的「玩家N已修建」读出来）。
+    /// 拿不到归属信息时（OwnerSeat 全是 0）退化为「不假设任何路是我的」，
+    /// 这样宁可多规划一次，也不会误判成已完成。
+    /// </summary>
+    private static Dictionary<string, List<(string To, Route Route)>> BuildMyGraph(GameSnapshot snap)
+    {
+        var g = new Dictionary<string, List<(string, Route)>>(StringComparer.Ordinal);
+        var mySeat = snap.MySeatNumber;
+
+        foreach (var r in snap.Routes)
+        {
+            if (r.OwnerSeat <= 0) continue;          // 没修
+            if (mySeat > 0 && r.OwnerSeat != mySeat) continue;   // 对手的
+
+            if (!g.TryGetValue(r.CityA, out var la)) { la = new List<(string, Route)>(); g[r.CityA] = la; }
+            if (!g.TryGetValue(r.CityB, out var lb)) { lb = new List<(string, Route)>(); g[r.CityB] = lb; }
+            la.Add((r.CityB, r));
+            lb.Add((r.CityA, r));
+        }
+
+        return g;
+    }
+
+    /// <summary>
+    /// 把规划渲染成一段可以直接记进笔记的文本。
+    ///
+    /// 用户要求：「模型先根据车票规划路径，记在小本本上，然后按部就班执行」。
+    /// 所以规划只在**开局（第一次拿到车票）时做一次**，写进 AI 自己的笔记，
+    /// 之后每回合照着笔记走，而不是每回合重新规划（那样会反复变卦）。
+    /// </summary>
+    public static string RenderForNotes(GameSnapshot snap)
+    {
+        var plan = BuildPlan(snap);
+        if (plan.Count == 0) return string.Empty;
+
+        var lines = new List<string> { "我的车票路线计划（按顺序修，别乱修别的路）：" };
+
+        // 按车票分组，每张票一条「A→B→C」的链
+        foreach (var g in plan.GroupBy(p => p.TicketId))
+        {
+            var ticket = snap.MyTickets.FirstOrDefault(t => t.Id == g.Key);
+            var cities = new List<string>();
+
+            foreach (var step in g)
+            {
+                if (cities.Count == 0) cities.Add(step.Route.CityA);
+                cities.Add(step.Route.CityB);
+            }
+
+            var routeIds = string.Join(",", g.Select(s => s.Route.Id));
+            lines.Add($"· 车票「{ticket}」：{string.Join("→", cities)}（路段 id: {routeIds}）");
+        }
+
+        var totalLen = plan.Sum(p => p.Route.Length);
+        lines.Add($"共 {plan.Count} 段，合计 {totalLen} 节车卡。按 id 顺序修，修完一张票再修下一张。");
+
+        return string.Join("\n", lines);
+    }
+
+    /// <summary>
+    /// 判断是否该「重新规划」：车票变了、或原计划的路被对手占了。
+    /// 没变化就继续照旧笔记执行，避免每回合反复改主意。
+    /// </summary>
+    public static bool NeedsReplan(GameSnapshot snap, string? notes)
+    {
+        if (string.IsNullOrWhiteSpace(notes)) return true;
+
+        var plan = BuildPlan(snap);
+        if (plan.Count == 0) return false;   // 都连通了，不用重规划
+
+        // 笔记里记的路段 id 是否还全都可用
+        foreach (var step in plan)
+        {
+            if (!notes.Contains($"id: {step.Route.Id}") && !notes.Contains($",{step.Route.Id}") &&
+                !notes.Contains($"{step.Route.Id},") && !notes.Contains($"{step.Route.Id}）"))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 一对城市的双线是否已被占用（2～3 人局时双线只能占 1 条）。
+    ///
+    /// 规则：2～3 人局，相邻城市之间的两条平行路只能修其中一条；
+    /// 4～5 人局两条都能修。所以少人局里「另一条平行线」不是可用备选，
+    /// 寻路必须把它当成同一段已被占。
+    /// </summary>
+    public static bool IsPairBlocked(GameSnapshot snap, Route route)
+    {
+        if (route.ParallelCount <= 1) return false;
+
+        var players = Math.Max(2, snap.Seats.Count(s => s.Occupied));
+        if (players >= 4) return false;   // 4 人以上双线都能用
+
+        var occupied = snap.OccupiedRouteIds.ToHashSet();
+        return snap.Routes.Any(r =>
+            r.Id != route.Id &&
+            occupied.Contains(r.Id) &&
+            ((r.CityA == route.CityA && r.CityB == route.CityB) ||
+             (r.CityA == route.CityB && r.CityB == route.CityA)));
     }
 
     /// <summary>
@@ -141,6 +251,10 @@ public static class RoutePlanner
         {
             if (onlyMine && !occupied.Contains(r.Id)) continue;
             if (!onlyMine && occupied.Contains(r.Id)) continue;
+
+            // 少人局的双线只能占 1 条：另一条平行线也不可走，
+            // 否则寻路会以为「还有一条平行的能过」而规划出一条走不通的路。
+            if (!onlyMine && IsPairBlocked(snap, r)) continue;
             Add(r.CityA, r.CityB, r);
         }
 

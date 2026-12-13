@@ -15,6 +15,19 @@ public sealed class Route
     /// <summary>同名城市对存在双线路时，用于区分（0/1）。</summary>
     public int ParallelIndex { get; init; }
 
+    /// <summary>
+    /// 这对城市之间一共有几条平行路线（1 或 2）。
+    ///
+    /// 美版有「双线」设计：同一对城市有两条并行的路，两人局只能用其中一条，
+    /// 三四人局可以两条都修。模型不知道这个就会以为「这条路没了 = 走不通」。
+    /// </summary>
+    public int ParallelCount { get; set; } = 1;
+
+    /// <summary>
+    /// 这条路是谁修的：0 表示没修，1/2/... 是玩家编号（从 aria-label 的「玩家N已修建」读出来）。
+    /// </summary>
+    public int OwnerSeat { get; set; }
+
     public int Points => Length switch
     {
         1 => 1,

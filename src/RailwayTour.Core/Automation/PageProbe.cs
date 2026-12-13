@@ -181,7 +181,9 @@ public sealed class PageProbe
             {
                 Id = r.Id, CityA = r.CityA, CityB = r.CityB, Length = r.Length,
                 Color = string.IsNullOrEmpty(r.Color) ? TrainColor.Unknown : TrainColorExtensions.ParseColor(r.Color),
-                RawLabel = r.RawLabel, ParallelIndex = r.ParallelIndex
+                RawLabel = r.RawLabel, ParallelIndex = r.ParallelIndex,
+                ParallelCount = r.ParallelCount <= 0 ? 1 : r.ParallelCount,
+                OwnerSeat = r.OwnerSeat
             });
         }
 
@@ -227,6 +229,13 @@ public sealed class PageRoute
     [JsonPropertyName("color")] public string Color { get; set; } = string.Empty;
     [JsonPropertyName("rawLabel")] public string RawLabel { get; set; } = string.Empty;
     [JsonPropertyName("parallelIndex")] public int ParallelIndex { get; set; }
+
+    /// <summary>同一对城市之间共有几条平行路（1 或 2）。</summary>
+    [JsonPropertyName("parallelCount")] public int ParallelCount { get; set; } = 1;
+
+    /// <summary>谁修的：0 未修，1/2/... 是玩家编号。</summary>
+    [JsonPropertyName("ownerSeat")] public int OwnerSeat { get; set; }
+
     [JsonPropertyName("occupied")] public bool Occupied { get; set; }
     [JsonPropertyName("selected")] public bool Selected { get; set; }
 }

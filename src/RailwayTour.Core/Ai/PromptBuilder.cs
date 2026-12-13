@@ -80,7 +80,7 @@ public static class PromptBuilder
 - 不确定时选择 Wait，绝不要编造 id。
 """;
 
-    public static string BuildUserPrompt(GameSnapshot snap, IReadOnlyList<ChatTurn>? history = null, string? notes = null, string? deckName = null)
+    public static string BuildUserPrompt(GameSnapshot snap, IReadOnlyList<ChatTurn>? history = null, string? notes = null, string? deckName = null, IReadOnlyDictionary<int, string>? myRoutes = null)
     {
         var sb = new StringBuilder();
         sb.AppendLine("【当前局面】");
@@ -128,11 +128,94 @@ public static class PromptBuilder
             sb.AppendLine($"- id={r.Route.Id} {r.Route} 需支付 {r.PayColor.ToChinese()}×{r.Need} 得分{r.Route.Points}");
         sb.AppendLine();
 
-        var occupied = snap.OccupiedRouteIds.ToHashSet();
-        var free = snap.Routes.Where(r => !occupied.Contains(r.Id)).Take(60).ToList();
-        sb.AppendLine("【地图上还空着的路线（节选）】");
-        foreach (var r in free) sb.AppendLine($"- id={r.Id} {r}");
-        sb.AppendLine();
+        // ---------- 车票路径规划 ----------
+        //
+        // 这里以前是「地图上还空着的路线（节选）」——列 60 条随机路线，
+        // 模型就从里面随便挑一条，于是出现「修洛杉矶→拉斯维加斯」
+        // 这种和车票毫不相干的路（用户截图反馈）。
+        //
+        // 现在改成：程序先按车票做 Dijkstra 寻路，把**规划出的路径**摆给模型看，
+        // 并明确告诉它「修路只能在这条路径上选」。模型负责判断时机和付款组合，
+        // 但不再需要自己在地图上乱找。
+        var plan = RailwayTour.Core.Ai.RoutePlanner.BuildPlan(snap);
+
+        // 先报进度：哪些已经修好了。
+        // 不告诉模型「你修过哪些路」，它不知道进度，会重复规划或以为没修。
+        if (myRoutes is { Count: > 0 })
+        {
+            sb.AppendLine("【我已经修好的路】");
+            foreach (var kv in myRoutes.OrderBy(k => k.Key))
+                sb.AppendLine($"- id={kv.Key} {kv.Value} ✅ 已完成");
+            sb.AppendLine("（这些不要再修，也别再为它们规划）");
+            sb.AppendLine();
+        }
+
+        // 对手占了哪些路：这决定「原计划还走不走得通」。
+        // 只报「被占但不是我修的」，避免和上面重复。
+        var occupiedSet = snap.OccupiedRouteIds.ToHashSet();
+        var opponentRoutes = snap.Routes
+            .Where(r => occupiedSet.Contains(r.Id))
+            .Where(r => myRoutes == null || !myRoutes.ContainsKey(r.Id))
+            .ToList();
+
+        if (opponentRoutes.Count > 0)
+        {
+            sb.AppendLine("【已被对手占用的路】");
+            foreach (var r in opponentRoutes.Take(30))
+            {
+                var who = r.OwnerSeat > 0 ? $"玩家{r.OwnerSeat}" : "对手";
+                sb.AppendLine($"- id={r.Id} {r} ❌ {who}已修建");
+            }
+            sb.AppendLine("（这些路你走不了；如果它们切断了你的车票路径，要考虑绕行或改目标）");
+            sb.AppendLine();
+        }
+
+        // 双线：同一对城市有两条平行路。
+        // 规则：2～3 人局只能占用其中 1 条；4～5 人局两条都能用。
+        // 模型不知道这点，就会把「另一条平行线」当成可用备选。
+        var doubles = snap.Routes
+            .Where(r => r.ParallelCount > 1)
+            .GroupBy(r => (A: r.CityA, B: r.CityB))
+            .Select(g => g.OrderBy(x => x.Id).ToList())
+            .ToList();
+
+        if (doubles.Count > 0)
+        {
+            var players = Math.Max(2, snap.Seats.Count(s => s.Occupied));
+            sb.AppendLine($"【双线路（当前 {players} 人局）】");
+            foreach (var pair in doubles.Take(12))
+            {
+                var a = pair[0];
+                var ids = string.Join(" / ", pair.Select(p => $"#{p.Id}"));
+                var anyOccupied = pair.Any(p => occupiedSet.Contains(p.Id));
+                var note = players >= 4
+                    ? "两条都能修"
+                    : anyOccupied ? "已被占 1 条，另一条也不能再修（少人局双线只能占 1 条）" : "两条里只能选一条修";
+                sb.AppendLine($"- {a.CityA}—{a.CityB}：{ids}（{note}）");
+            }
+            sb.AppendLine();
+        }
+
+        if (plan.Count > 0)
+        {
+            sb.AppendLine("【你的车票路径规划（修路请只在这条路径上选）】");
+            foreach (var step in plan)
+            {
+                var afford = RailwayTour.Core.Ai.RoutePlanner.CanAfford(snap, step.Route) ? "✅ 现在付得起" : "⏳ 车卡还不够";
+                sb.AppendLine($"- id={step.Route.Id} {step.Route} 服务车票「{step.TicketText}」 {afford}");
+            }
+            sb.AppendLine();
+            sb.AppendLine("说明：上面这些路段是把你的车票连起来的最省路径（多张票共用的路段只列一次）。");
+            sb.AppendLine("修路时**优先从这些 id 里选**；只有它们都修不了（车卡不够/被对手占了）时，");
+            sb.AppendLine("才考虑修别的路做过渡。不要在地图上随便挑一条不相干的路。");
+            sb.AppendLine();
+        }
+        else if (snap.MyTickets.Count > 0)
+        {
+            sb.AppendLine("【车票路径规划】");
+            sb.AppendLine("你的车票已经全部连通，或暂时无法规划。可以抽新票，或修路为下一张票做准备。");
+            sb.AppendLine();
+        }
 
         sb.AppendLine("【availableActions】");
         foreach (var a in snap.AvailableActions) sb.AppendLine($"- {a}");

@@ -155,12 +155,20 @@
       : colorPart.replace(/[^紫白蓝黄橙黑红绿]/g, '').slice(0, 1);
 
     var selected = el.getAttribute('aria-pressed') === 'true';
+
+    // 归属：aria-label 里带「玩家N已修建」，直接读出来。
+    // 这是唯一可靠的信号（靠颜色猜不准，正常路线也有颜色）。
+    var ownerSeat = 0;
+    var om = norm(label).match(/玩家\s*(\d+)\s*已修建/);
+    if (om) ownerSeat = parseInt(om[1], 10);
+
     out.routes.push({
       id: id, cityA: norm(m.groups.a), cityB: norm(m.groups.b),
       length: parseInt(m.groups.n, 10), color: color,
       rawLabel: norm(label), parallelIndex: parallel[key] - 1,
       occupied: occupied, selected: selected,
-      tunnel: isTunnel, ferry: isFerry
+      tunnel: isTunnel, ferry: isFerry,
+      ownerSeat: ownerSeat
     });
     if (occupied) out.occupiedRouteIds.push(id);
     if (selected) { out.selectedRouteId = id; out.selectedRouteLabel = norm(label); }
@@ -194,6 +202,21 @@
       pushRoute(id, label, g, occupied);
     });
   }
+
+  // ---------- 双线统计 ----------
+  // 同一对城市之间有几条平行路（1 或 2）。
+  // 规则：2～3 人局时，一对城市的双线**只能占用 1 条**；
+  // 4～5 人局两条都能用。模型不知道这点就会把「另一条平行线」当备选。
+  var pairCount = {};
+  out.routes.forEach(function (r) {
+    var k = r.cityA + '|' + r.cityB;
+    var k2 = r.cityB + '|' + r.cityA;
+    pairCount[k] = (pairCount[k] || 0) + 1;
+    if (k2 !== k) pairCount[k2] = pairCount[k];
+  });
+  out.routes.forEach(function (r) {
+    r.parallelCount = pairCount[r.cityA + '|' + r.cityB] || 1;
+  });
 
   // ---------- 手牌 ----------
   if (isEu) {
