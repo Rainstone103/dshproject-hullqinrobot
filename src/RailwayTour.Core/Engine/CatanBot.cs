@@ -50,6 +50,14 @@ public sealed class CatanBot : IGameBot
     private int _lastTargetCount = -1;
     private bool _joined;
     private bool _started;
+
+    /// <summary>
+    /// 本局是否已经设置过人数。
+    ///
+    /// 设过一次就不再碰：否则用户手动改人数后，房主 AI 每轮都会覆盖回去，
+    /// 表现就是「人数改不了」。
+    /// </summary>
+    private bool _playerCountApplied;
     private CatanSnapshot? _lastSnapshot;
 
     /// <summary>上一次「等待/开局失败」的状态，用来避免重复刷同一行日志。</summary>
@@ -200,10 +208,18 @@ public sealed class CatanBot : IGameBot
             var curPlayers = ParseIntField(cfgRaw, "players");
             var occupied = probe.Seats.Count(s => s.Occupied);
 
-            if (_options.PlayerCount > 0 && curPlayers != _options.PlayerCount)
+            if (_options.PlayerCount > 0 && curPlayers != _options.PlayerCount && !_playerCountApplied)
             {
+                // 只在「本局还没设过人数」时设一次。
+                //
+                // 之前每轮都检查并覆盖，用户在 app 里改完人数，
+                // 房主 AI 下一轮又把它改回去，表现就是「改不了」——
+                // 用户原话「匪夷所思」。
+                //
+                // 现在设过一次就记住，之后不再碰，把控制权交回用户。
                 var raw = await _exec(CatanScripts.SetPlayerCount(_options.PlayerCount), ct);
                 await _log($"[{_options.Nickname}] 人数设为 {_options.PlayerCount}（当前 {curPlayers}）: {ResultText(raw)}");
+                _playerCountApplied = true;
                 await Task.Delay(800, ct);
                 return true;
             }

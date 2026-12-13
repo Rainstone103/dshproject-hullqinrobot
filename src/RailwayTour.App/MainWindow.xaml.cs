@@ -200,6 +200,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        FitToScreen();
         LoadSettings();
         SlotList.ItemsSource = _slots;
         UpdateBackendInfo();
@@ -209,6 +210,38 @@ public partial class MainWindow : Window
         // 伪输入框的自绘光标
         RoomCaretTimer.Tick += RoomCaretTick;
         SyncRoomDisplay();
+    }
+
+    /// <summary>
+    /// 按屏幕工作区自适应窗口大小。
+    ///
+    /// 之前 XAML 里写死 1500x960，在 1366x768、1280x720 或高 DPI 缩放
+    /// （125% / 150% / 200%）的屏幕上窗口会超出屏幕，右侧内容被切掉，
+    /// 用户反馈「未适配特殊屏幕比」。
+    ///
+    /// 策略：优先用 1500x960（设计尺寸），但不超过工作区的 92%；
+    /// 同时不低于 MinWidth/MinHeight（XAML 里设了 900x600）。
+    /// </summary>
+    private void FitToScreen()
+    {
+        // 用工作区（不含任务栏），不是整块屏幕
+        var wa = SystemParameters.WorkArea;
+        if (wa.Width <= 0 || wa.Height <= 0) return;
+
+        const double designW = 1500, designH = 960;
+        const double maxRatio = 0.92;
+
+        // 工作区是 DIP 单位，和 Width/Height 一致，不需要再按 DPI 换算
+        var w = Math.Min(designW, wa.Width * maxRatio);
+        var h = Math.Min(designH, wa.Height * maxRatio);
+
+        // 不能小于最小尺寸，否则布局会挤爆
+        Width = Math.Max(w, MinWidth);
+        Height = Math.Max(h, MinHeight);
+
+        // 居中（CenterScreen 在尺寸变化后可能偏，这里显式摆一次）
+        Left = wa.Left + (wa.Width - Width) / 2;
+        Top = wa.Top + (wa.Height - Height) / 2;
     }
 
     /// <summary>标题栏显示版本号（取自程序集，避免和 csproj 两处不同步）。</summary>
@@ -831,34 +864,24 @@ public partial class MainWindow : Window
 
     private void SyncExpectedPlayers()
     {
+        // 人数只由用户决定，程序**绝不自动改**。
+        //
+        // 之前这里会按「AI 数 + 玩家数」自动推导并覆盖下拉框，
+        // 于是用户点「玩家进入」后人数自己从 2 变成 3，而且改不回去——
+        // 用户反馈「匪夷所思」，这个行为确实是错的。
+        //
+        // 现在只做一件事：如果用户当前选的人数装不下已经坐下的人，
+        // 只**提示**，不动值。
         var ais = _slots.Count(s => s.IsAi);
         var hasPlayer = _playerSlot != null ? 1 : 0;
-        var natural = ais + hasPlayer;
+        var occupied = ais + hasPlayer;
 
-        // 上限按游戏来：卡坦岛 2..8，牛头王 2..16，铁路 2..5。
-        // 从 profile 取，别再硬编码——牛头王后来扩到 16 人，
-        // 硬编码 5/8 会把它截断。
-        var max = _profile.PlayerCounts.Count > 0 ? _profile.PlayerCounts.Max() : 5;
-        if (natural < 2) natural = 2;
-        if (natural > max) natural = max;
+        if (PlayerCountCombo.SelectedItem is not int cur) return;
 
-        // 用户手动选过的人数要尊重，不要每次加/减 AI 都强行改回去。
-        //
-        // 以前这里无条件把人数设成「AI + 玩家」，
-        // 用户手动设 3 人但只有 1 个 AI 时会被立刻改回 2 人，
-        // 表现就是「配置不起作用」。
-        var saved = _settings.ExpectedPlayers;
-        var userChose = _profile.PlayerCounts.Contains(saved) && saved >= natural;
-
-        if (PlayerCountCombo.SelectedItem is not int cur || cur != (userChose ? saved : natural))
+        if (occupied > cur)
         {
-            var target = userChose ? saved : natural;
-            _suppressPlayerCountChange = true;
-            try { PlayerCountCombo.SelectedItem = target; }
-            finally { _suppressPlayerCountChange = false; }
-
-            if (!userChose)
-                Log($"人数自动设为 {target}（AI {ais} + 玩家 {hasPlayer}）");
+            Log($"⚠ 当前设的是 {cur} 人，但已经有 {occupied} 个座位（AI {ais} + 玩家 {hasPlayer}）。" +
+                $"请手动把人数调到 {occupied} 或更多，否则坐不下。");
         }
     }
 

@@ -41,6 +41,14 @@ public sealed class NimmtBot : IGameBot
 
     private readonly List<string> _history = new();
     private bool _joined;
+
+    /// <summary>
+    /// 本局是否已经设置过人数。
+    ///
+    /// 设过一次就不再碰：否则用户手动改人数后，房主 AI 每轮都会覆盖回去，
+    /// 表现就是「人数改不了」。
+    /// </summary>
+    private bool _playerCountApplied;
     private NimmtSnapshot? _lastSnapshot;
     private string? _lastWaitingLog;
     private string? _lastActionKey;
@@ -247,11 +255,15 @@ public sealed class NimmtBot : IGameBot
         var curPlayers = ParseIntField(cfgRaw, "players");
         var occupied = probe.Seats.Count(s => s.Occupied);
 
-        // 人数
-        if (_options.PlayerCount > 0 && curPlayers != _options.PlayerCount)
+        // 人数：只在还没设过时设一次。
+        //
+        // 之前每轮都检查覆盖，用户在 app 里改完人数，房主 AI 下一轮又改回去，
+        // 表现就是「人数改不了」。设过就记住，把控制权交回用户。
+        if (_options.PlayerCount > 0 && curPlayers != _options.PlayerCount && !_playerCountApplied)
         {
             var raw = await _exec(NimmtScripts.SetPlayerCount(_options.PlayerCount), ct);
             await _log($"[{_options.Nickname}] 人数设为 {_options.PlayerCount}（当前 {curPlayers}）: {ResultText(raw)}");
+            _playerCountApplied = true;
             await Task.Delay(900, ct);
             return true;
         }

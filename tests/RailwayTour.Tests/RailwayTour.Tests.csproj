@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -13,5 +13,25 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\RailwayTour.Core\RailwayTour.Core.csproj" />
+  </ItemGroup>
+  <!--
+    把 App 的 XAML 复制到测试输出目录。
+    测试产物被重定向到 %LOCALAPPDATA%\RailwayTourBuild\bin\...，
+    离源码树很远，靠相对路径回溯找不到 XAML。
+    直接复制过来，测试就只依赖输出目录。
+  -->
+  <ItemGroup>
+    <None Include="..\..\src\RailwayTour.App\MainWindow.xaml"
+          Link="AppXaml\MainWindow.xaml"
+          CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\src\RailwayTour.App\MainWindow.xaml.cs"
+          Link="AppXaml\MainWindow.xaml.cs"
+          CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\src\RailwayTour.Core\Engine\CatanBot.cs"
+          Link="CoreSrc\CatanBot.cs"
+          CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\src\RailwayTour.Core\Engine\NimmtBot.cs"
+          Link="CoreSrc\NimmtBot.cs"
+          CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

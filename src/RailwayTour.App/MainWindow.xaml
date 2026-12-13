@@ -1,11 +1,19 @@
 <Window x:Class="RailwayTour.App.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="桌游 AI 对局台" Height="960" Width="1500"
+        Title="桌游 AI 对局台"
         Icon="Assets/app.ico"
         Background="{DynamicResource BgBrush}"
         Foreground="{DynamicResource TextBrush}"
-        WindowStartupLocation="CenterScreen">
+        WindowStartupLocation="CenterScreen"
+        SizeToContent="Manual"
+        MinWidth="900" MinHeight="600">
+    <!--
+        尺寸不写死 Height/Width。
+        之前写死 1500x960，在 1366x768 或高 DPI 缩放的屏幕上会超出屏幕，
+        右侧内容被切掉（用户反馈「未适配特殊屏幕比」）。
+        改为在构造函数里按工作区大小自适应，并留出边距。
+    -->
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
@@ -40,8 +48,15 @@
             <TabItem Header="主页">
                 <Grid Margin="0,16,0,0">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="460"/>
-                        <ColumnDefinition Width="*"/>
+                        <!--
+                            左栏不写死 460。
+                            2880x1920 @200% 的屏幕上工作区逻辑宽度只有约 1440，
+                            460 的固定左栏会把右栏挤到 900 出头，右侧内容（配置面板、
+                            开始游戏按钮）被压变形（用户反馈）。
+                            改成「最多 460，最少 360」，让它在窄屏下按比例收缩。
+                        -->
+                        <ColumnDefinition Width="Auto" MinWidth="330" MaxWidth="460"/>
+                        <ColumnDefinition Width="*" MinWidth="520"/>
                     </Grid.ColumnDefinitions>
 
                     <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto">
@@ -326,7 +341,7 @@
                 <Grid Margin="0,16,0,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="380"/>
+                        <ColumnDefinition Width="Auto" MinWidth="300" MaxWidth="380"/>
                     </Grid.ColumnDefinitions>
 
                     <Grid Grid.Column="0" Margin="0,0,16,0">
@@ -414,11 +429,12 @@
                                 <DataTemplate>
                                     <Grid Margin="4,6">
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="120"/>
-                                            <ColumnDefinition Width="200"/>
-                                            <ColumnDefinition Width="70"/>
-                                            <ColumnDefinition Width="130"/>
-                                            <ColumnDefinition Width="*"/>
+                                            <!-- 按比例分配，窄屏不撑出横向滚动条 -->
+                                            <ColumnDefinition Width="2*" MinWidth="80"/>
+                                            <ColumnDefinition Width="3*" MinWidth="120"/>
+                                            <ColumnDefinition Width="1*" MinWidth="50"/>
+                                            <ColumnDefinition Width="2*" MinWidth="90"/>
+                                            <ColumnDefinition Width="2*" MinWidth="80"/>
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Grid.Column="0" Text="{Binding SlotName}" FontWeight="SemiBold"
                                                    Foreground="{DynamicResource TextBrush}"/>
@@ -442,7 +458,7 @@
             <TabItem Header="回放">
                 <Grid Margin="0,16,0,0">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="320"/>
+                        <ColumnDefinition Width="Auto" MinWidth="260" MaxWidth="320"/>
                         <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
 

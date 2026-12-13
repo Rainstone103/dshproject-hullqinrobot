@@ -30,6 +30,11 @@ public static class PromptBuilder
   那 1 站既没省多少，也没让最长链变长。
   判断标准：这条路能让最长链变长吗？能就优先。
 
+  **主动争取那 10 分**：实战数据表明，输掉一局常常就差这 10 分。
+  车票都规划完之后，如果手里还有富余车卡，
+  应该继续从自己主干线的**两端向外延伸**，去抢最长铁路奖励，
+  而不是攒着车卡不动。对手的最长链比你长时更要去争。
+
 · 可以绕路
   不必强行走直线。只要总车卡可接受，绕远但能把最长链串起来是划算的。
 
@@ -193,6 +198,25 @@ public static class PromptBuilder
             foreach (var kv in myRoutes.OrderBy(k => k.Key))
                 sb.AppendLine($"- id={kv.Key} {kv.Value} ✅ 已完成");
             sb.AppendLine("（这些不要再修，也别再为它们规划）");
+            sb.AppendLine();
+
+            // 最长铁路对比：让模型知道该不该去争那 10 分。
+            // 只说「+10 分」模型不会主动去抢，必须给出「我 vs 对手」的具体差距。
+            var myChain = RoutePlanner.LongestChain(snap);
+            var oppBest = snap.Seats
+                .Where(s => !s.IsMe)
+                .Select(s => RoutePlanner.LongestChain(snap, RoutePlanner.RoutesOwnedBy(snap, s.Seat)))
+                .DefaultIfEmpty(0)
+                .Max();
+
+            sb.AppendLine("【最长铁路】");
+            sb.AppendLine($"- 我的最长连续铁路：{myChain} 节");
+            sb.AppendLine($"- 对手最长：{oppBest} 节");
+            if (myChain >= oppBest)
+                sb.AppendLine($"- 目前我领先（+10 分是我的）。守住它：别让对手超过 {myChain} 节。");
+            else
+                sb.AppendLine($"- 我落后 {oppBest - myChain} 节，**那 10 分在对手手里**。" +
+                              $"要继续向外延伸自己的主干线去抢，至少要超过 {oppBest} 节。");
             sb.AppendLine();
         }
 

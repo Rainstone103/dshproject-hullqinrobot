@@ -40,13 +40,23 @@ public static class RoutePlanner
     /// <summary>我自己修的路（免费通行）。</summary>
     private static HashSet<int> MyRoutes(GameSnapshot snap)
     {
-        var mySeat = snap.MySeatNumber;
+        return RoutesOwnedBy(snap, snap.MySeatNumber);
+    }
+
+    /// <summary>
+    /// 指定座位拥有的路段 id 集合。
+    ///
+    /// 公开出来是为了算「对手最长铁路」——
+    /// 不对比对手的话，模型不知道自己该不该去争那 10 分。
+    /// </summary>
+    public static HashSet<int> RoutesOwnedBy(GameSnapshot snap, int seat)
+    {
         var mine = new HashSet<int>();
+        if (seat <= 0) return mine;
 
         foreach (var r in snap.Routes)
         {
-            if (r.OwnerSeat <= 0) continue;
-            if (mySeat > 0 && r.OwnerSeat != mySeat) continue;
+            if (r.OwnerSeat != seat) continue;
             mine.Add(r.Id);
         }
 
@@ -243,7 +253,68 @@ public static class RoutePlanner
             }
         }
 
-        return MergeIsolatedSegments(snap, result, mine);
+        result = MergeIsolatedSegments(snap, result, mine);
+        result = ExtendForLongestRailway(snap, result, mine);
+        return result;
+    }
+
+    /// <summary>
+    /// 为了「最长铁路 +10 分」主动延长自己的主干线。
+    ///
+    /// 为什么需要（用户实战截图）：
+    ///   本地 AI 铁路 51 / 奖励 0 / 最长 21，真人铁路 67 / 奖励 10 / 最长 33。
+    ///   AI 车票分反而更高（33 vs 25），说明选票没问题，
+    ///   **纯粹是没去争那 10 分最长铁路奖励**。
+    ///
+    /// 之前的实现只在 PickNextRoute 里对「已经在规划上的路」排个序，
+    /// 从没把「为了变长而修一条新路」纳入规划，所以主干线停在 21 节就不动了。
+    ///
+    /// 做法：从我的路网两端向外找最便宜的延伸，接上一条能变长的空路，
+    /// 加进规划（排在最后，不影响先做车票）。
+    /// </summary>
+    private static List<PlanStep> ExtendForLongestRailway(
+        GameSnapshot snap, List<PlanStep> plan, HashSet<int> mine)
+    {
+        // 只在「车票都规划完了、还有富余车卡」时才去争最长铁路。
+        // 车票是硬收益，最长铁路是锦上添花，优先级必须在车票之后。
+        var needForTickets = plan.Sum(p => p.Route.Length);
+        var myCars = snap.MyTrainCars;
+        if (myCars <= 0) return plan;
+
+        // 车卡不够完成车票 → 不折腾
+        var hand = snap.Seats.FirstOrDefault(s => s.IsMe)?.HandCount ?? 0;
+        if (needForTickets > hand + myCars / 2) return plan;
+
+        var built = new HashSet<int>(mine);
+        var planned = plan.Select(p => p.Route.Id).ToHashSet();
+
+        // 我的网络端点（度 <= 1 的城市）
+        var myCities = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var r in snap.Routes)
+        {
+            if (!built.Contains(r.Id)) continue;
+            myCities[r.CityA] = myCities.GetValueOrDefault(r.CityA) + 1;
+            myCities[r.CityB] = myCities.GetValueOrDefault(r.CityB) + 1;
+        }
+        if (myCities.Count == 0) return plan;
+
+        var ends = myCities.Where(kv => kv.Value <= 1).Select(kv => kv.Key).ToHashSet();
+        if (ends.Count == 0) ends = myCities.Keys.ToHashSet();
+
+        var best = snap.Routes
+            .Where(r => !built.Contains(r.Id) && !planned.Contains(r.Id))
+            .Where(r => !IsPairBlocked(snap, r))
+            .Where(r => ends.Contains(r.CityA) || ends.Contains(r.CityB))
+            .Where(r => CanAfford(snap, r))
+            .OrderBy(r => r.Length)
+            .ThenByDescending(r => r.Points)
+            .FirstOrDefault();
+
+        if (best == null) return plan;
+
+        // 标记成「最长铁路延伸」，便于日志和 prompt 说明意图
+        plan.Add(new PlanStep(best, -1, "最长铁路延伸"));
+        return plan;
     }
 
     /// <summary>
@@ -442,40 +513,7 @@ public static class RoutePlanner
     public static int LongestChain(GameSnapshot snap, HashSet<int>? mineOverride = null)
     {
         var mine = mineOverride ?? MyRoutes(snap);
-        if (mine.Count == 0) return 0;
-
-        var adj = new Dictionary<string, List<(string To, int Len)>>(StringComparer.Ordinal);
-        foreach (var r in snap.Routes)
-        {
-            if (!mine.Contains(r.Id)) continue;
-            if (!adj.TryGetValue(r.CityA, out var la)) { la = new List<(string, int)>(); adj[r.CityA] = la; }
-            if (!adj.TryGetValue(r.CityB, out var lb)) { lb = new List<(string, int)>(); adj[r.CityB] = lb; }
-            la.Add((r.CityB, r.Length));
-            lb.Add((r.CityA, r.Length));
-        }
-
-        var best = 0;
-
-        void Dfs(string cur, HashSet<string> seen, int len)
-        {
-            if (len > best) best = len;
-            if (!adj.TryGetValue(cur, out var nexts)) return;
-
-            foreach (var (to, l) in nexts)
-            {
-                if (!seen.Add(to)) continue;
-                Dfs(to, seen, len + l);
-                seen.Remove(to);
-            }
-        }
-
-        foreach (var start in adj.Keys.ToList())
-        {
-            var seen = new HashSet<string>(StringComparer.Ordinal) { start };
-            Dfs(start, seen, 0);
-        }
-
-        return best;
+        return LongestChainWith(snap, snap.Routes, mine);
     }
 
     /// <summary>
@@ -485,8 +523,91 @@ public static class RoutePlanner
     public static int LongestChainAfter(GameSnapshot snap, Route route)
     {
         var mine = MyRoutes(snap);
+
+        // 注意：route 可能不在 snap.Routes 里（比如还没修的空路，
+        // 或者调用方临时构造的候选路）。
+        // 之前只把 id 加进 mine，但 LongestChain 是遍历 snap.Routes 建图的，
+        // 不在 snap 里的路根本不会被算进去，结果永远是「延长 0」，
+        // 于是「优先延长最长链」这个策略实际上从未生效。
+        var routes = snap.Routes;
+        var inSnapshot = routes.Any(r => r.Id == route.Id);
+
+        if (!inSnapshot)
+        {
+            routes = new List<Route>(routes) { route };
+        }
+
         mine.Add(route.Id);
-        return LongestChain(snap, mine);
+        return LongestChainWith(snap, routes, mine);
+    }
+
+    /// <summary>用给定的路线集合计算最长链（内部实现，便于注入临时路线）。</summary>
+    private static int LongestChainWith(
+        GameSnapshot snap, IReadOnlyList<Route> routes, HashSet<int> mine)
+    {
+        if (mine.Count == 0) return 0;
+
+        var adj = new Dictionary<string, List<(string To, int Len)>>(StringComparer.Ordinal);
+        foreach (var r in routes)
+        {
+            if (!mine.Contains(r.Id)) continue;
+            if (!adj.TryGetValue(r.CityA, out var la)) { la = new List<(string, int)>(); adj[r.CityA] = la; }
+            if (!adj.TryGetValue(r.CityB, out var lb)) { lb = new List<(string, int)>(); adj[r.CityB] = lb; }
+            la.Add((r.CityB, r.Length));
+            lb.Add((r.CityA, r.Length));
+        }
+
+        return LongestPath(adj);
+    }
+
+    /// <summary>
+    /// 在无向加权图上求最长简单路径的长度。
+    ///
+    /// 朴素 DFS 是指数级的，100 条路的地图上会把 AI 卡死
+    /// （用户反馈「调度也得改」）。
+    /// 这里加两个剪枝：
+    ///   1. 分支限界：当前长度 + 剩余可用总长度 &lt;= 已知最优 → 剪掉
+    ///   2. 只从「端点」起步（度为 1 或度数小的点），长链的端点一定在叶子附近
+    /// </summary>
+    private static int LongestPath(Dictionary<string, List<(string To, int Len)>> adj)
+    {
+        if (adj.Count == 0) return 0;
+
+        var totalLen = adj.Values.Sum(v => v.Sum(e => e.Len)) / 2;
+        var best = 0;
+
+        // 起步点：优先度数小的（叶子），长链端点几乎总是叶子
+        var starts = adj.Keys
+            .OrderBy(k => adj[k].Count)
+            .ToList();
+
+        void Dfs(string cur, HashSet<string> seen, int len, int remaining)
+        {
+            if (len > best) best = len;
+
+            // 分支限界：即使把剩下的全走完也超不过当前最优，就别走了
+            if (len + remaining <= best) return;
+
+            if (!adj.TryGetValue(cur, out var nexts)) return;
+
+            foreach (var (to, l) in nexts)
+            {
+                if (!seen.Add(to)) continue;
+                Dfs(to, seen, len + l, remaining - l);
+                seen.Remove(to);
+            }
+        }
+
+        foreach (var start in starts)
+        {
+            // 已经找到足够长的链时，只从叶子再试；否则全试
+            if (best >= totalLen) break;
+
+            var seen = new HashSet<string>(StringComparer.Ordinal) { start };
+            Dfs(start, seen, 0, totalLen);
+        }
+
+        return best;
     }
 
     /// <summary>我的铁路网覆盖了哪些城市。</summary>
