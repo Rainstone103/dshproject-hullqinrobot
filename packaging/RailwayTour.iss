@@ -52,17 +52,25 @@ MinVersion=10.0.17763
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
-[Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
+[InstallDelete]
+; 升级安装时先删掉桌面/开始菜单里的旧快捷方式，
+; 之后由 [Icons] 重新创建，保证指向的是新版本目录。
+; （不删的话，某些情况下旧 .lnk 会残留并指向已失效的路径，
+;   用户双击桌面图标打不开——「桌面若有老版本则替换」就是要避免这个。）
+Type: files; Name: "{autodesktop}\{#MyAppName}.lnk"
+Type: files; Name: "{group}\{#MyAppName}.lnk"
 
 [Files]
 ; 自包含发布产物（含 .NET 运行时，用户无需装 .NET）
 Source: "..\publish\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+; 桌面快捷方式：无条件创建（不是可选任务）。
+; 同名的旧快捷方式已被上面的 [InstallDelete] 清掉，这里写的是全新的，
+; 所以升级安装后桌面图标一定指向新版本。
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
