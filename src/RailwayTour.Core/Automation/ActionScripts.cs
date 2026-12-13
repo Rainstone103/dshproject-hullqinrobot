@@ -39,17 +39,49 @@ public static class ActionScripts
         }
         // 选项既可能是 <button>，也可能是 span.choice-option-label（点它的外层 label）
         function clickOption(text){
-          var b = btnExact(text);
-          if(b && !dis(b)){ realClick(b); return true; }
-          var labels = [].slice.call(document.querySelectorAll('.choice-option-label, label, span'));
-          for(var i=0;i<labels.length;i++){
-            if(norm(labels[i].innerText)!==text) continue;
-            if(labels[i].children.length>0) continue;
-            var target = labels[i].closest('label, button, [role=radio], [role=button]') || labels[i].parentElement || labels[i];
-            realClick(target);
-            return true;
+          // 页面配置项是 <label><input type=radio> + <span class="choice-option"> 结构。
+          // 选中态由 React 控制（class 里的 primary / input.checked），
+          // 只派发 click 事件不保证生效，所以点完必须回读校验。
+          function isOn(){
+            var lab = findLabel(text);
+            if(!lab) return false;
+            var inp = lab.querySelector('input');
+            if(inp) return inp.checked === true;
+            var box = lab.querySelector('.choice-option');
+            return !!(box && box.classList.contains('primary'));
           }
-          return false;
+          function findLabel(t){
+            var ls = [].slice.call(document.querySelectorAll('label, [role=radio]'));
+            for(var i=0;i<ls.length;i++){
+              if(norm(ls[i].innerText) === t) return ls[i];
+            }
+            return null;
+          }
+
+          var lab = findLabel(text);
+          if(!lab) return false;
+          if(isOn()) return true;              // 已经选中，不用点
+
+          // 依次尝试：label 本身 → 内层可点元素 → 原生 input
+          var targets = [lab];
+          var inner = lab.querySelector('.choice-option') || lab.querySelector('.choice-option-label');
+          if(inner) targets.push(inner);
+          var inp = lab.querySelector('input');
+          if(inp) targets.push(inp);
+
+          for(var k=0;k<targets.length;k++){
+            var t = targets[k];
+            realClick(t);
+            if(isOn()) return true;
+            // 兜底：直接改 input 并广播事件，绕开 React 的受控逻辑
+            if(inp){
+              inp.click();
+              if(isOn()) return true;
+            }
+          }
+
+          // 最后再读一次，失败就如实返回 false（不再谎报成功）
+          return isOn();
         }
         """;
 
@@ -95,16 +127,25 @@ public static class ActionScripts
     /// <summary>房主修改本局配置（人数 / 牌组），不开始游戏。</summary>
     public static string ConfigureGame(int players, string? deck) => Wrap($$"""
         var changed = [];
+        var failed = [];
         var wantPlayers = {{players}};
         var wantDeck = {{Js(deck ?? string.Empty)}};
 
         if(wantPlayers >= 2 && wantPlayers <= 5){
             if(clickOption(wantPlayers+'人')) changed.push(wantPlayers+'人');
-            else changed.push('找不到'+wantPlayers+'人');
+            else failed.push(wantPlayers+'人');
         }
         if(wantDeck){
             if(clickOption(wantDeck)) changed.push(wantDeck);
-            else changed.push('找不到'+wantDeck);
+            else failed.push(wantDeck);
+        }
+
+        // 必须如实反映结果：之前 clickOption 只检查「找到元素」就返回 true，
+        // 于是日志一直报「3人 / 基础」成功，但页面根本没变（用户截图反馈）。
+        if(failed.length > 0){
+            return done(false, '改不动：' + failed.join(',') +
+                (changed.length ? '（已生效：' + changed.join(',') + '）' : '') +
+                '。可能你不是房主，或配置面板已锁定');
         }
         return done(true, changed.join(' / '));
         """);
@@ -115,12 +156,21 @@ public static class ActionScripts
         var wantDeck = {{Js(deck ?? string.Empty)}};
 
         var notes = [];
+        var failed = [];
         if(wantPlayers >= 2 && wantPlayers <= 5){
             if(clickOption(wantPlayers+'人')) notes.push('人数='+wantPlayers);
-            else notes.push('找不到'+wantPlayers+'人');
+            else failed.push(wantPlayers+'人');
         }
         if(wantDeck){
             if(clickOption(wantDeck)) notes.push('牌组='+wantDeck);
+            else failed.push(wantDeck);
+        }
+
+        // 配置没改成功就别急着开始，否则开出来的局人数不对
+        if(failed.length > 0){
+            return done(false, '配置改不动：' + failed.join(',') +
+                '。可能你不是房主，或配置面板已锁定' +
+                (notes.length ? '（已生效：' + notes.join(',') + '）' : ''));
         }
 
         var start = btnExact('开始游戏');

@@ -243,7 +243,135 @@ public static class RoutePlanner
             }
         }
 
-        return result;
+        return MergeIsolatedSegments(snap, result, mine);
+    }
+
+    /// <summary>
+    /// 把互不相连的规划段接起来。
+    ///
+    /// 为什么需要：每张票独立寻路时，两条线路可能各自成立、
+    /// 但在图上彼此孤立。用户截图里就是这样——绿色路网分成三段
+    /// （西雅图一小段、芝加哥—匹兹堡、亚特兰大—罗利），
+    /// 每段都推进不了任何一张完整的票，等于白花车卡。
+    ///
+    /// 做法：把「我已有的路 + 规划要修的路」合起来看成一张网，
+    /// 找出互不相连的连通分量。如果分量 >1，就用最省的路把它们连起来。
+    /// 这样既保留「每张票各自最省」的优点，又保证最终连成一张网。
+    /// </summary>
+    private static List<PlanStep> MergeIsolatedSegments(
+        GameSnapshot snap, List<PlanStep> plan, HashSet<int> mine)
+    {
+        if (plan.Count == 0) return plan;
+
+        var built = new HashSet<int>(mine);
+        var planned = plan.ToDictionary(p => p.Route.Id, p => p);
+
+        // 迭代几次：每轮合并一对分量，直到只剩一个（或连不上）
+        for (var guard = 0; guard < 8; guard++)
+        {
+            var comps = Components(snap, built, planned.Keys);
+            if (comps.Count <= 1) break;
+
+            // 找连接任意两个分量的最省路（优先已规划的路段，其次新路）
+            var best = FindBridge(snap, comps, built, planned);
+            if (best == null) break;
+
+            if (!planned.ContainsKey(best.Id))
+            {
+                var ticket = snap.MyTickets.FirstOrDefault();
+                var text = ticket?.ToString() ?? "连接";
+                planned[best.Id] = new PlanStep(best, ticket?.Id ?? 0, text);
+                plan.Add(planned[best.Id]);
+            }
+        }
+
+        return plan;
+    }
+
+    /// <summary>把「已修 + 待修」合成一张网，求连通分量（每个分量是一组城市）。</summary>
+    private static List<HashSet<string>> Components(
+        GameSnapshot snap, HashSet<int> mine, IEnumerable<int> plannedIds)
+    {
+        var active = new HashSet<int>(mine);
+        active.UnionWith(plannedIds);
+
+        var parent = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        string Find(string x)
+        {
+            if (!parent.ContainsKey(x)) parent[x] = x;
+            while (parent[x] != x)
+            {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        }
+
+        void Union(string a, string b)
+        {
+            var ra = Find(a);
+            var rb = Find(b);
+            if (ra != rb) parent[ra] = rb;
+        }
+
+        foreach (var r in snap.Routes)
+        {
+            if (!active.Contains(r.Id)) continue;
+            Union(r.CityA, r.CityB);
+        }
+
+        var groups = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var city in parent.Keys.ToList())
+        {
+            var root = Find(city);
+            if (!groups.TryGetValue(root, out var set))
+            {
+                set = new HashSet<string>(StringComparer.Ordinal);
+                groups[root] = set;
+            }
+            set.Add(city);
+        }
+
+        return groups.Values.ToList();
+    }
+
+    /// <summary>找一条能连接两个不同分量的最省路。</summary>
+    private static Route? FindBridge(
+        GameSnapshot snap, List<HashSet<string>> comps,
+        HashSet<int> mine, Dictionary<int, PlanStep> planned)
+    {
+        var occupied = snap.OccupiedRouteIds.ToHashSet();
+
+        var compOf = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (var i = 0; i < comps.Count; i++)
+            foreach (var c in comps[i]) compOf[c] = i;
+
+        Route? best = null;
+        var bestCost = double.MaxValue;
+
+        foreach (var r in snap.Routes)
+        {
+            if (occupied.Contains(r.Id) && !mine.Contains(r.Id)) continue;  // 对手的
+            if (IsPairBlocked(snap, r)) continue;
+
+            if (!compOf.TryGetValue(r.CityA, out var ca)) continue;
+            if (!compOf.TryGetValue(r.CityB, out var cb)) continue;
+            if (ca == cb) continue;   // 同一分量，连了没意义
+
+            // 已规划的路段优先（不额外增加施工量）
+            var cost = planned.ContainsKey(r.Id)
+                ? -1.0
+                : r.Length + (r.IsGray ? 0.5 : 0);
+
+            if (cost < bestCost)
+            {
+                bestCost = cost;
+                best = r;
+            }
+        }
+
+        return best;
     }
 
     /// <summary>

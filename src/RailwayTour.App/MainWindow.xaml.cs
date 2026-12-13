@@ -293,7 +293,13 @@ public partial class MainWindow : Window
             _settings.NpcModelIds = NpcModelList.SelectedItems.Cast<ApiEndpoint>().Select(x => x.Id).ToList();
 
             if (DeckCombo.SelectedItem is string deck) _settings.DeckName = deck;
-            _settings.ExpectedPlayers = PlayerCountCombo.SelectedItem is int n ? n : 0;
+
+            // 只有在「用户手动选过人数」时才写回。
+            //
+            // 否则自动推导出来的值（比如只有 1 个 AI 时算出 2 人）
+            // 会把用户之前设的 3 人覆盖掉，重启后就是「配置不起作用」。
+            if (_playerCountTouched)
+                _settings.ExpectedPlayers = PlayerCountCombo.SelectedItem is int n ? n : 0;
 
             Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
             File.WriteAllText(SettingsPath, _settings.ToJson());
@@ -774,12 +780,46 @@ public partial class MainWindow : Window
     /// 人数下拉按游戏给不同范围：卡坦岛 2..8，铁路 2..5。
     /// 之前写死 2..5，选不到卡坦岛支持的 6/7/8 人。
     /// </summary>
+    /// <summary>
+    /// 用户是否手动选过人数。
+    ///
+    /// 区分「用户选的」和「程序自动推导的」很重要：
+    /// 只有用户选的才值得持久化，否则自动值会覆盖用户意图，
+    /// 表现就是「配置不起作用」。
+    /// </summary>
+    private bool _playerCountTouched;
+
+    /// <summary>程序主动设置选中值时置位，避免被误判成「用户操作」。</summary>
+    private bool _suppressPlayerCountChange;
+
+    private void PlayerCountChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressPlayerCountChange) return;
+        if (!IsLoaded || PlayerCountCombo.SelectedItem is not int) return;
+        _playerCountTouched = true;
+    }
+
     private void RefreshPlayerCountChoices()
     {
         var counts = _profile.PlayerCounts;
         PlayerCountCombo.ItemsSource = counts;
+
+        // 优先恢复用户上次选择的人数。
+        //
+        // 以前这里只判断「当前选中项是否合法」，不合法就重置成第一个（2 人）。
+        // 于是用户设了 3 人、重启后又变回 2 人（用户报「配置不起作用」）。
         if (PlayerCountCombo.SelectedItem is not int cur || !counts.Contains(cur))
-            PlayerCountCombo.SelectedItem = counts.Count > 0 ? counts[0] : 2;
+        {
+            var saved = _settings.ExpectedPlayers;
+            _suppressPlayerCountChange = true;
+            try
+            {
+                PlayerCountCombo.SelectedItem = counts.Contains(saved)
+                    ? saved
+                    : counts.Count > 0 ? counts[0] : 2;
+            }
+            finally { _suppressPlayerCountChange = false; }
+        }
     }
 
     private void SyncExpectedPlayers()
@@ -793,10 +833,23 @@ public partial class MainWindow : Window
         if (natural < 2) natural = 2;
         if (natural > max) natural = max;
 
-        if (PlayerCountCombo.SelectedItem is not int cur || cur != natural)
+        // 用户手动选过的人数要尊重，不要每次加/减 AI 都强行改回去。
+        //
+        // 以前这里无条件把人数设成「AI + 玩家」，
+        // 用户手动设 3 人但只有 1 个 AI 时会被立刻改回 2 人，
+        // 表现就是「配置不起作用」。
+        var saved = _settings.ExpectedPlayers;
+        var userChose = _profile.PlayerCounts.Contains(saved) && saved >= natural;
+
+        if (PlayerCountCombo.SelectedItem is not int cur || cur != (userChose ? saved : natural))
         {
-            PlayerCountCombo.SelectedItem = natural;
-            Log($"人数自动设为 {natural}（AI {ais} + 玩家 {hasPlayer}）");
+            var target = userChose ? saved : natural;
+            _suppressPlayerCountChange = true;
+            try { PlayerCountCombo.SelectedItem = target; }
+            finally { _suppressPlayerCountChange = false; }
+
+            if (!userChose)
+                Log($"人数自动设为 {target}（AI {ais} + 玩家 {hasPlayer}）");
         }
     }
 
