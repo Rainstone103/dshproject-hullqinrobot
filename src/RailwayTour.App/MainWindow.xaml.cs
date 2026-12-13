@@ -364,6 +364,13 @@ public partial class MainWindow : Window
         ModelPoolList.ItemsSource = pool;
         ModelPoolList.DisplayMemberPath = "DisplayLong";
         ModelPoolList.SelectedValuePath = "Id";
+
+        // ModelPool 是 List<T>，增删不会通知 UI。
+        // 这里统一刷新一次，避免「改了但界面没变」。
+        ModelPoolList.Items.Refresh();
+        NpcModelList.Items.Refresh();
+        PlayerModelCombo.Items.Refresh();
+        TranslatorModelCombo.Items.Refresh();
     }
 
     private void UpdateBackendInfo()
@@ -1367,11 +1374,56 @@ public partial class MainWindow : Window
 
     private void RemoveModelClick(object sender, RoutedEventArgs e)
     {
-        if (ModelPoolList.SelectedItem is ApiEndpoint ep)
+        if (ModelPoolList.SelectedItem is not ApiEndpoint ep)
         {
-            _settings.ModelPool.Remove(ep);
-            RefreshModelCombos();
+            MessageBox.Show(this, "请先在列表里选中要删除的模型。", "删除模型",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
         }
+
+        // 本地算法是兜底：API 不通、没网、不想花钱时全靠它。
+        // 删掉就没有离线能力了，所以禁止删除。
+        if (LocalBrain.IsLocal(ep))
+        {
+            MessageBox.Show(this,
+                "「本地算法」是离线兜底模型，不能删除。\n\n" +
+                "当 API 不通、没有网络或不想消耗额度时，AI 会回退到它继续打牌。",
+                "不能删除本地模型",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        // 不允许删到空：至少要留一个模型，否则对局无法开始。
+        if (_settings.ModelPool.Count <= 1)
+        {
+            MessageBox.Show(this, "至少要保留一个模型。", "删除模型",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        var name = string.IsNullOrWhiteSpace(ep.Name) ? ep.Id : ep.Name;
+        var ok = MessageBox.Show(this, $"确定删除模型「{name}」？", "删除模型",
+            MessageBoxButton.OKCancel, MessageBoxImage.Question);
+        if (ok != MessageBoxResult.OK) return;
+
+        // 按 Id 删除，不靠引用相等——列表项可能来自 UI 绑定的副本。
+        _settings.ModelPool.RemoveAll(x => x.Id == ep.Id);
+
+        // 删掉的正好是当前玩家模型 / 翻译模型 → 回退到第一个可用的，
+        // 否则下拉框会指向一个已经不存在的 id，开始游戏时直接失败。
+        if (!_settings.ModelPool.Any(x => x.Id == _settings.PlayerModelId))
+            _settings.PlayerModelId = _settings.ModelPool[0].Id;
+
+        if (!_settings.ModelPool.Any(x => x.Id == _settings.TranslatorModelId))
+            _settings.TranslatorModelId = _settings.PlayerModelId;
+
+        // ModelPool 是 List<T>（不是 ObservableCollection），
+        // 单纯重设 ItemsSource 到同一个实例时 WPF 不会重建列表，
+        // 用户看到的就是「点了删除但模型还在」。所以显式刷新一次。
+        RefreshModelCombos();
+        ModelPoolList.Items.Refresh();
+
+        SaveSettings();
     }
 
     private void EditModelClick(object sender, RoutedEventArgs e)
