@@ -171,6 +171,13 @@ public partial class MainWindow : Window
 {
     private AppSettings _settings = new();
     private readonly ObservableCollection<BrowserSlot> _slots = new();
+
+    /// <summary>
+    /// 输入法是否正在组字（拼音还没上屏）。
+    /// 房间号只收字母数字，组字期间若去过滤会打断输入，
+    /// 用户看到的现象是「框里什么都没有、像不能输入」。
+    /// </summary>
+    private bool _imeComposing;
     private readonly List<string> _logLines = new();
     private CancellationTokenSource? _loopCts;
     private Task? _loopTask;
@@ -1378,20 +1385,47 @@ public partial class MainWindow : Window
     // ------------------------------------------------------------ 分享链接
 
     /// <summary>
-    /// 房间号输入变化：实时过滤成「字母 + 数字」并限长 8 位。
-    /// 站点前端本身就只保留 [a-zA-Z0-9]，中文和符号都会导致 404。
+    /// 房间号输入变化：过滤成「字母 + 数字」并限长 8 位。
+    ///
+    /// 踩过的坑（用户报「房间号输入框不能输入、没有光标」）：
+    /// 以前每次 TextChanged 都立刻回写过滤结果。中文输入法打字时，
+    /// 拼音字母先进文本框、上屏又变成汉字，于是每次输入都被清理一遍——
+    /// 用户看到的现象就是框里什么都没有、像根本不能输入。
+    ///
+    /// 修法：XAML 里给这个框关掉了输入法（InputMethod.IsInputMethodEnabled=False），
+    /// 房间号本来就只收字母数字，不需要中文输入法。这里再兜一层：
+    /// 整串都被清掉时不清空、只提示一次，避免又把框刷空。
     /// </summary>
     private void RoomIdChanged(object sender, TextChangedEventArgs e)
     {
         var raw = RoomIdBox.Text;
         var clean = GameProfile.SanitizeRoomId(raw);
 
-        if (clean != raw)
+        if (clean == raw) return;
+
+        // 整串都被清掉 → 保留原样并提示，别把框刷空
+        if (clean.Length == 0)
         {
-            RoomIdBox.Text = clean;
-            RoomIdBox.CaretIndex = clean.Length;
-            Log($"[房间号] 只能输入字母或数字，最多 {GameProfile.MaxRoomIdLength} 位");
+            HintRoomId();
+            return;
         }
+
+        var caret = RoomIdBox.CaretIndex;
+        RoomIdBox.Text = clean;
+        RoomIdBox.CaretIndex = Math.Min(caret, clean.Length);
+        Log($"[房间号] 已清理为 {clean}（只能字母或数字，最多 {GameProfile.MaxRoomIdLength} 位）");
+    }
+
+    private static bool _roomHinted;
+
+    /// <summary>
+    /// 输入了中文/符号时提示一次（只提示一次，避免每敲一个键刷屏）。
+    /// </summary>
+    private void HintRoomId()
+    {
+        if (_roomHinted) return;
+        _roomHinted = true;
+        Log("[房间号] 只能是字母或数字，中文和符号会被忽略");
     }
 
     /// <summary>复制房间链接，方便发给异地/其他设备的玩家。</summary>

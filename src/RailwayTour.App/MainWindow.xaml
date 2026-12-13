@@ -64,7 +64,9 @@
                                         <StackPanel Grid.Column="1" Margin="6,0,0,0">
                                             <TextBlock Text="房间号（最多 8 位）" Foreground="{DynamicResource MutedBrush}" FontSize="12"/>
                                             <TextBox x:Name="RoomIdBox" Height="36" Margin="0,4,0,0"
-                                                     MaxLength="8" TextChanged="RoomIdChanged"/>
+                                                     MaxLength="8" TextChanged="RoomIdChanged"
+                                                     InputMethod.IsInputMethodEnabled="False"
+                                                     ToolTip="房间号只能是字母或数字（最多 8 位）"/>
                                         </StackPanel>
                                     </Grid>
                                     <TextBlock x:Name="ModeNote" Foreground="{DynamicResource MutedBrush}"
@@ -147,7 +149,8 @@
                                     <ComboBox x:Name="PlayerModelCombo" Height="36" Margin="0,4,0,10"/>
                                     <TextBlock Text="AI 模型池（可多选，按顺序分配）"
                                                Foreground="{DynamicResource MutedBrush}" FontSize="12"/>
-                                    <ListBox x:Name="NpcModelList" Height="88" Margin="0,4,0,0"
+                                    <ListBox x:Name="NpcModelList" MinHeight="88" MaxHeight="220" Margin="0,4,0,0"
+                                             ScrollViewer.VerticalScrollBarVisibility="Auto"
                                              Background="Transparent" Foreground="{DynamicResource TextBrush}"/>
                                 </StackPanel>
                             </Border>
