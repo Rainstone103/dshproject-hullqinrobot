@@ -33,3 +33,8 @@ src/RailwayTour.App/Assets/icon-raw.png
 # 系统
 Thumbs.db
 .DS_Store
+
+# 打包产物（安装包与自包含发布目录，不入库）
+publish/
+dist/
+*.iss.bak

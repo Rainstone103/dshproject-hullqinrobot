@@ -26,13 +26,22 @@
 # 桌游 AI 对局台
 
 <p>
-  <img alt="version" src="https://img.shields.io/badge/version-1.4.3-blue">
+  <img alt="version" src="https://img.shields.io/badge/version-1.4.4-blue">
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey">
   <img alt=".NET" src="https://img.shields.io/badge/.NET-8.0-purple">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-green">
 </p>
 
-**当前版本：v1.4.3**
+**当前版本：v1.4.4**
+
+## 下载安装
+
+去 [Releases](https://github.com/Rainstone103/dshproject-hullqinrobot/releases/latest) 下载 `RailwayTour-Setup-x.y.z.exe`，双击安装即可。
+
+- **无需另装 .NET 运行时**（安装包自带 .NET 8 自包含运行时）
+- 系统要求：Windows 10 1809 及以上（需要 WebView2 运行时；Win11 已内置）
+- 安装到当前用户目录，**不需要管理员权限**
+- 卸载：设置 → 应用 → 「桌游 AI 对局台」；用户设置与回放保留在 `%LOCALAPPDATA%\RailwayTour`
 
 给 [hullqin 网页桌游](https://game.hullqin.cn) 加上「多个 AI 同桌对战」的 Windows 桌面客户端。
 
@@ -70,16 +79,23 @@
 
 ## 版本与发布
 
-当前版本 **v1.4.3**，版本号统一在 [`Directory.Build.props`](Directory.Build.props) 里维护，改一处即可。
+当前版本 **v1.4.4**，版本号统一在 [`Directory.Build.props`](Directory.Build.props) 里维护，改一处即可。
 
-发布节奏：**每积累 5 个版本发一次 Release**（例如 v1.4.3 → v1.4.7 时打包一次）。
+发布节奏：**每积累 5 个版本发一次 Release**（例如 v1.4.4 → v1.4.8 时打包一次）。
 中间的版本只提交代码，不单独发二进制，避免 Releases 页刷屏。
 
 打包命令：
 
 ```powershell
-dotnet publish src\RailwayTour.App\RailwayTour.App.csproj -c Release -r win-x64 --self-contained false
+# 一步到位：自包含发布 + 生成安装包，产物在 dist\
+powershell -ExecutionPolicy Bypass -File packaging\build-release.ps1
+
+# 再把安装包传到 GitHub Releases
+powershell -ExecutionPolicy Bypass -File packaging\publish-release.ps1
 ```
+
+安装包由 [Inno Setup](https://jrsoftware.org/isinfo.php) 生成，脚本在 [`packaging\RailwayTour.iss`](packaging/RailwayTour.iss)。
+采用**自包含发布**（`--self-contained true`），安装包约 53 MB，用户无需预装 .NET 运行时。
 
 ## 项目结构
 
