@@ -102,7 +102,6 @@
             <Setter Property="Padding" Value="12,9"/>
             <Setter Property="FontSize" Value="14"/>
             <Setter Property="FontFamily" Value="{StaticResource MdFont}"/>
-            <Setter Property="VerticalContentAlignment" Value="Center"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="TextBox">
@@ -110,9 +109,22 @@
                                 BorderBrush="{TemplateBinding BorderBrush}"
                                 BorderThickness="{TemplateBinding BorderThickness}"
                                 CornerRadius="4">
+                            <!--
+                                插入符（光标）不显示的原因排查记录：
+                                UIA 的 TextPattern 显示「选区存在但 GetBoundingRectangles() 返回 0 个矩形」，
+                                也就是插入符是零尺寸 —— 不是被遮挡、也不是颜色透明。
+
+                                根因：PART_ContentHost 用 ScrollViewer 时，如果它被 Margin/Padding
+                                内缩，WPF 计算插入符矩形会落到内容区外，于是画不出来。
+                                这里让 ScrollViewer 完全铺满 Border，内边距交给 Border 的 Padding，
+                                并且不给 ScrollViewer 任何 Margin。
+                            -->
                             <ScrollViewer x:Name="PART_ContentHost"
-                                          Margin="{TemplateBinding Padding}"
-                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                                          Padding="{TemplateBinding Padding}"
+                                          VerticalAlignment="Stretch"
+                                          HorizontalAlignment="Stretch"
+                                          VerticalScrollBarVisibility="Hidden"
+                                          HorizontalScrollBarVisibility="Hidden"/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
@@ -277,7 +289,6 @@
             <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
             <Setter Property="FontSize" Value="14"/>
             <Setter Property="FontFamily" Value="{StaticResource MdFont}"/>
-            <Setter Property="VerticalContentAlignment" Value="Center"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="CheckBox">

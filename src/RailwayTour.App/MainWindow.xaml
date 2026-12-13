@@ -63,10 +63,57 @@
                                         </StackPanel>
                                         <StackPanel Grid.Column="1" Margin="6,0,0,0">
                                             <TextBlock Text="房间号（最多 8 位）" Foreground="{DynamicResource MutedBrush}" FontSize="12"/>
-                                            <TextBox x:Name="RoomIdBox" Height="36" Margin="0,4,0,0"
-                                                     MaxLength="8" TextChanged="RoomIdChanged"
-                                                     InputMethod.IsInputMethodEnabled="False"
-                                                     ToolTip="房间号只能是字母或数字（最多 8 位）"/>
+                                            <!--
+                                                伪输入框。
+                                                真正的 TextBox 只负责接收键盘输入，前景和插入符都设成透明，
+                                                视觉完全由上面叠加的 TextBlock + 自绘光标负责。
+
+                                                为什么这么做：这个 TextBox 用了自定义模板，
+                                                WPF 的插入符始终画不出来（能打字、但看不到光标）。
+                                                与其继续和控件内部较劲，不如自己画一个光标。
+                                            -->
+                                            <Grid Height="36" Margin="0,4,0,0"
+                                                  Background="{DynamicResource CardHighBrush}">
+                                                <Border x:Name="RoomBoxBorder" CornerRadius="4"
+                                                        BorderThickness="1"
+                                                        BorderBrush="{DynamicResource OutlineBrush}"
+                                                        IsHitTestVisible="False"/>
+                                                <TextBlock x:Name="RoomDisplay" Margin="13,0,0,0"
+                                                           VerticalAlignment="Center" FontSize="14"
+                                                           FontFamily="{StaticResource MdFont}"
+                                                           Foreground="{DynamicResource TextBrush}"
+                                                           IsHitTestVisible="False"/>
+                                                <!-- 自绘光标：2px 竖线，靠定时器闪烁 -->
+                                                <Rectangle x:Name="RoomCaret" Width="1.5" Height="16"
+                                                           HorizontalAlignment="Left" VerticalAlignment="Center"
+                                                           Margin="13,0,0,0" RadiusX="0.75" RadiusY="0.75"
+                                                           Fill="{DynamicResource AccentBrush}"
+                                                           Visibility="Collapsed"
+                                                           IsHitTestVisible="False"/>
+                                                <TextBlock x:Name="RoomPlaceholder" Margin="13,0,0,0"
+                                                           VerticalAlignment="Center" FontSize="14"
+                                                           FontFamily="{StaticResource MdFont}"
+                                                           Foreground="{DynamicResource MutedBrush}"
+                                                           Text="输入房间号"
+                                                           IsHitTestVisible="False"/>
+                                                <!-- 真正的输入层：透明，只收键盘 -->
+                                                <TextBox x:Name="RoomIdBox"
+                                                         Background="Transparent" BorderThickness="0"
+                                                         Foreground="Transparent" CaretBrush="Transparent"
+                                                         SelectionBrush="Transparent"
+                                                         Padding="12,0" FontSize="14"
+                                                         FontFamily="{StaticResource MdFont}"
+                                                         MaxLength="8"
+                                                         TextChanged="RoomIdChanged"
+                                                         GotKeyboardFocus="RoomBoxFocus"
+                                                         LostKeyboardFocus="RoomBoxBlur"
+                                                         PreviewKeyUp="RoomIdPreviewKeyUp"
+                                                         PreviewMouseUp="RoomIdPreviewMouseUp"
+                                                         PreviewMouseLeftButtonDown="RoomIdMouseDown"
+                                                         SelectionChanged="RoomIdSelectionChanged"
+                                                         InputMethod.IsInputMethodEnabled="False"
+                                                         ToolTip="房间号只能是字母或数字（最多 8 位）"/>
+                                            </Grid>
                                         </StackPanel>
                                     </Grid>
                                     <TextBlock x:Name="ModeNote" Foreground="{DynamicResource MutedBrush}"

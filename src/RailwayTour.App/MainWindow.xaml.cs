@@ -178,6 +178,15 @@ public partial class MainWindow : Window
     /// 用户看到的现象是「框里什么都没有、像不能输入」。
     /// </summary>
     private bool _imeComposing;
+
+    /// <summary>
+    /// 伪输入框的光标闪烁定时器。
+    /// 真实 TextBox 在该模板下画不出插入符，所以自己画一个并让它闪。
+    /// </summary>
+    private readonly System.Windows.Threading.DispatcherTimer RoomCaretTimer = new()
+    {
+        Interval = TimeSpan.FromMilliseconds(500)
+    };
     private readonly List<string> _logLines = new();
     private CancellationTokenSource? _loopCts;
     private Task? _loopTask;
@@ -196,6 +205,10 @@ public partial class MainWindow : Window
         UpdateBackendInfo();
         ShowVersion();
         Closing += OnClosing;
+
+        // 伪输入框的自绘光标
+        RoomCaretTimer.Tick += RoomCaretTick;
+        SyncRoomDisplay();
     }
 
     /// <summary>标题栏显示版本号（取自程序集，避免和 csproj 两处不同步）。</summary>
@@ -1401,19 +1414,152 @@ public partial class MainWindow : Window
         var raw = RoomIdBox.Text;
         var clean = GameProfile.SanitizeRoomId(raw);
 
-        if (clean == raw) return;
-
-        // 整串都被清掉 → 保留原样并提示，别把框刷空
-        if (clean.Length == 0)
+        if (clean != raw)
         {
-            HintRoomId();
+            // 整串都被清掉 → 保留原样并提示，别把框刷空
+            if (clean.Length == 0)
+            {
+                HintRoomId();
+            }
+            else
+            {
+                var caret = RoomIdBox.CaretIndex;
+                RoomIdBox.Text = clean;
+                RoomIdBox.CaretIndex = Math.Min(caret, clean.Length);
+                Log($"[房间号] 已清理为 {clean}（只能字母或数字，最多 {GameProfile.MaxRoomIdLength} 位）");
+            }
+        }
+
+        SyncRoomDisplay();
+    }
+
+    /// <summary>
+    /// 把真实 TextBox 的内容同步到自绘显示层，并定位光标。
+    ///
+    /// 这个输入框是「伪输入框」：真实 TextBox 的字体和插入符都设成透明，
+    /// 只用来接收键盘；视觉由 RoomDisplay（文字）和 RoomCaret（自绘光标）负责。
+    /// 原因是 WPF 在该自定义模板下画不出插入符（能打字但看不到光标）。
+    /// </summary>
+    private void SyncRoomDisplay()
+    {
+        var text = RoomIdBox.Text ?? string.Empty;
+
+        RoomDisplay.Text = text;
+        RoomPlaceholder.Visibility = text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        // 光标位置 = 前缀文字宽度 + 左边距
+        var caret = Math.Clamp(RoomIdBox.CaretIndex, 0, text.Length);
+        var prefix = text[..caret];
+        var width = MeasureTextWidth(prefix);
+
+        RoomCaret.Margin = new Thickness(13 + width, 0, 0, 0);
+        RoomCaret.Visibility = RoomIdBox.IsKeyboardFocused && text.Length < GameProfile.MaxRoomIdLength
+            ? Visibility.Visible
+            : (RoomIdBox.IsKeyboardFocused ? Visibility.Visible : Visibility.Collapsed);
+    }
+
+    /// <summary>测量一段文字在输入框字体下的像素宽度。</summary>
+    private double MeasureTextWidth(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return 0;
+
+        var typeface = new System.Windows.Media.Typeface(
+            RoomDisplay.FontFamily, RoomDisplay.FontStyle,
+            RoomDisplay.FontWeight, RoomDisplay.FontStretch);
+        var ft = new System.Windows.Media.FormattedText(
+            s,
+            System.Globalization.CultureInfo.CurrentUICulture,
+            System.Windows.FlowDirection.LeftToRight,
+            typeface,
+            RoomDisplay.FontSize,
+            System.Windows.Media.Brushes.Black,
+            VisualTreeHelper.GetDpi(this).PixelsPerDip);
+
+        return ft.WidthIncludingTrailingWhitespace;
+    }
+
+    /// <summary>光标闪烁：500ms 亮灭一次，和系统光标节奏一致。</summary>
+    private void RoomCaretTick(object? sender, EventArgs e)
+    {
+        if (!RoomIdBox.IsKeyboardFocused)
+        {
+            RoomCaret.Visibility = Visibility.Collapsed;
             return;
         }
 
-        var caret = RoomIdBox.CaretIndex;
-        RoomIdBox.Text = clean;
-        RoomIdBox.CaretIndex = Math.Min(caret, clean.Length);
-        Log($"[房间号] 已清理为 {clean}（只能字母或数字，最多 {GameProfile.MaxRoomIdLength} 位）");
+        RoomCaret.Visibility = RoomCaret.Visibility == Visibility.Visible
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+    }
+
+    private void RoomBoxFocus(object sender, System.Windows.Input.KeyboardFocusChangedEventArgs e)
+    {
+        RoomBoxBorder.BorderBrush = (Brush)FindResource("AccentBrush");
+        RoomBoxBorder.BorderThickness = new Thickness(2);
+        RoomCaret.Visibility = Visibility.Visible;
+        RoomCaretTimer.Start();
+        SyncRoomDisplay();
+    }
+
+    private void RoomBoxBlur(object sender, System.Windows.Input.KeyboardFocusChangedEventArgs e)
+    {
+        RoomBoxBorder.BorderBrush = (Brush)FindResource("OutlineBrush");
+        RoomBoxBorder.BorderThickness = new Thickness(1);
+        RoomCaret.Visibility = Visibility.Collapsed;
+        RoomCaretTimer.Stop();
+    }
+
+    /// <summary>
+    /// 键盘/选区变化时同步光标位置。
+    /// 用 PreviewKeyUp 而不是 KeyDown：让 TextBox 先处理完再取 CaretIndex。
+    /// </summary>
+    private void RoomIdPreviewKeyUp(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        SyncRoomDisplay();
+    }
+
+    private void RoomIdPreviewMouseUp(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        // 真实 TextBox 已经按点击位置设好 CaretIndex，这里只需要让自绘光标跟上
+        SyncRoomDisplay();
+    }
+
+    /// <summary>
+    /// 点击输入框时按「点到的字符位置」设置插入点。
+    ///
+    /// TextBox 的字体是透明的，默认点击定位依赖它自己的字符命中测试，
+    /// 在透明前景 + 自定义模板下并不可靠；这里自己算一次更稳。
+    /// </summary>
+    private void RoomIdMouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        RoomIdBox.Focus();
+
+        var text = RoomIdBox.Text ?? string.Empty;
+        if (text.Length == 0)
+        {
+            RoomIdBox.CaretIndex = 0;
+            SyncRoomDisplay();
+            return;
+        }
+
+        // 把点击位置换算成「第几个字符」
+        var x = e.GetPosition(RoomDisplay).X;
+        var best = text.Length;
+        var acc = 0.0;
+        for (var i = 0; i < text.Length; i++)
+        {
+            var w = MeasureTextWidth(text[i].ToString());
+            if (x < acc + w / 2) { best = i; break; }
+            acc += w;
+        }
+
+        RoomIdBox.CaretIndex = Math.Clamp(best, 0, text.Length);
+        SyncRoomDisplay();
+    }
+
+    private void RoomIdSelectionChanged(object sender, RoutedEventArgs e)
+    {
+        SyncRoomDisplay();
     }
 
     private static bool _roomHinted;
