@@ -130,6 +130,17 @@ public sealed class GameBot : IGameBot
             var probe = await ProbeAsync(ct);
             if (probe == null) return false;
 
+            // 座位信息有时序问题：页面刚加载/刚坐下时座位卡还没渲染，
+            // 探测会拿到 MySeat=0、IsOwner=false，于是「应用配置」以为
+            // 这个窗口不是房主而跳过（用户截图：页面明明显示房主 AI）。
+            // 这里补一次重试，座位卡出现后就能读到。
+            if (probe.MySeat <= 0 && probe.Phase != "Home")
+            {
+                await Task.Delay(400, ct);
+                var again = await ProbeAsync(ct);
+                if (again != null && again.MySeat > 0) probe = again;
+            }
+
             var snap = probe.ToSnapshot();
             snap.RoomId = Options.RoomId;
             LastSnapshot = snap;

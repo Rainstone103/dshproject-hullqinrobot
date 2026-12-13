@@ -891,7 +891,12 @@ public partial class MainWindow : Window
         var players = PlayerCountCombo.SelectedItem is int n ? n : 0;
         var deck = DeckCombo.SelectedItem as string;
 
-        // 同 HostStartClick：不猜房主，轮询所有窗口，谁有配置面板就谁点
+        // 不依赖 IsOwner 猜测：LastStatus 只在 AI 决策时刷新，
+        // 等待室里 Bot 还没决策，IsOwner 往往是 false/空，
+        // 于是「有房主的窗口」被排在后面甚至被误判成「没有窗口能应用配置」。
+        //
+        // 改成：所有就绪窗口都试一遍，让 ConfigureGame 自己校验结果
+        // （它现在会回读 checked 状态，改不动就返回 false）。
         var candidates = _slots.Where(s => s.Browser.IsReady)
             .OrderByDescending(s => s.Bot?.LastStatus?.IsOwner == true)
             .ToList();
@@ -901,12 +906,38 @@ public partial class MainWindow : Window
         {
             try
             {
-                var raw = await slot.Browser.ExecuteAsync(ActionScripts.ConfigureGame(players, deck));
-                if (IsOkRaw(raw)) { Log($"[{slot.DisplayName}] 应用配置: {raw}"); return; }
+                // 页面刚渲染时配置面板可能还没挂上事件，第一次点往往无效。
+                // 所以重试两次，而不是一次失败就跳到下一个窗口。
+                for (var attempt = 1; attempt <= 2; attempt++)
+                {
+                    var raw = await slot.Browser.ExecuteAsync(ActionScripts.ConfigureGame(players, deck));
+                    if (IsOkRaw(raw))
+                    {
+                        Log($"[{slot.DisplayName}] 应用配置: {raw}");
+                        return;
+                    }
+
+                    // 面板不存在 = 游戏已开始，重试也没用，直接如实报告
+                    if (raw.Contains("配置面板不存在"))
+                    {
+                        Log($"⚠ 配置面板已关闭：游戏已经开始，人数/牌组只能在「开始游戏」前修改。" +
+                            $"若要改，请先「结束游戏」回到等待室。");
+                        return;
+                    }
+
+                    if (attempt == 2)
+                        Log($"[{slot.DisplayName}] 配置未生效: {raw}");
+
+                    await Task.Delay(600);
+                }
             }
-            catch { /* 换下一个窗口 */ }
+            catch (Exception ex)
+            {
+                Log($"[{slot.DisplayName}] 应用配置异常: {ex.Message}");
+            }
         }
-        Log("⚠ 没有窗口能应用配置（房主可能还没进房间，或本局已开始）");
+
+        Log("⚠ 没有窗口能应用配置：所有窗口都改不动（可能你不是房主）");
     }
 
     private async void HostStartClick(object sender, RoutedEventArgs e)

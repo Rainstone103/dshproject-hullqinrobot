@@ -40,16 +40,12 @@ public static class ActionScripts
         // 选项既可能是 <button>，也可能是 span.choice-option-label（点它的外层 label）
         function clickOption(text){
           // 页面配置项是 <label><input type=radio> + <span class="choice-option"> 结构。
-          // 选中态由 React 控制（class 里的 primary / input.checked），
-          // 只派发 click 事件不保证生效，所以点完必须回读校验。
-          function isOn(){
-            var lab = findLabel(text);
-            if(!lab) return false;
-            var inp = lab.querySelector('input');
-            if(inp) return inp.checked === true;
-            var box = lab.querySelector('.choice-option');
-            return !!(box && box.classList.contains('primary'));
-          }
+          // 选中态由 React 控制（input.checked / class 里的 primary）。
+          //
+          // 关键坑：React 是**异步重渲染**，点完立刻读还是旧值。
+          // 实测：点击后 0ms / 300ms 读都是旧值，1200ms 才更新。
+          // 所以不能「点完马上校验」，必须轮询等它生效，
+          // 否则会误判成「改不动」，日志谎报失败（用户截图反馈）。
           function findLabel(t){
             var ls = [].slice.call(document.querySelectorAll('label, [role=radio]'));
             for(var i=0;i<ls.length;i++){
@@ -57,12 +53,19 @@ public static class ActionScripts
             }
             return null;
           }
+          function isOn(lab){
+            if(!lab) return false;
+            var inp = lab.querySelector('input');
+            if(inp) return inp.checked === true;
+            var box = lab.querySelector('.choice-option');
+            return !!(box && box.classList.contains('primary'));
+          }
 
           var lab = findLabel(text);
           if(!lab) return false;
-          if(isOn()) return true;              // 已经选中，不用点
+          if(isOn(lab)) return true;              // 已经选中
 
-          // 依次尝试：label 本身 → 内层可点元素 → 原生 input
+          // 依次尝试：label → 内层可点元素 → 原生 input
           var targets = [lab];
           var inner = lab.querySelector('.choice-option') || lab.querySelector('.choice-option-label');
           if(inner) targets.push(inner);
@@ -70,18 +73,24 @@ public static class ActionScripts
           if(inp) targets.push(inp);
 
           for(var k=0;k<targets.length;k++){
-            var t = targets[k];
-            realClick(t);
-            if(isOn()) return true;
-            // 兜底：直接改 input 并广播事件，绕开 React 的受控逻辑
-            if(inp){
-              inp.click();
-              if(isOn()) return true;
-            }
+            realClick(targets[k]);
+            if(isOn(lab)) return true;
           }
 
-          // 最后再读一次，失败就如实返回 false（不再谎报成功）
-          return isOn();
+          // 轮询等待 React 重渲染（最多约 2 秒）
+          return waitFor(function(){ return isOn(findLabel(text)); }, 2000);
+        }
+
+        // 同步忙等：探测脚本是同步执行的，用 Date.now 自旋。
+        // 页面配置项渲染通常在 1.2 秒内完成。
+        function waitFor(pred, timeoutMs){
+          var start = Date.now();
+          while(Date.now() - start < timeoutMs){
+            if(pred()) return true;
+            var until = Date.now() + 50;
+            while(Date.now() < until){ /* spin */ }
+          }
+          return pred();
         }
         """;
 
@@ -130,6 +139,23 @@ public static class ActionScripts
         var failed = [];
         var wantPlayers = {{players}};
         var wantDeck = {{Js(deck ?? string.Empty)}};
+
+        // 先判断配置面板在不在。
+        // 面板只在「还没开始游戏」时存在；开始后 React 会把它整个移除，
+        // 此时不是「改不动」，而是「已经开始了，改不了」——
+        // 这两种情况必须分开报，否则日志会误导成「你不是房主」。
+        function hasPanel(){
+          if(document.querySelector('.game-settings')) return true;
+          var ls = [].slice.call(document.querySelectorAll('label, [role=radio]'));
+          for(var i=0;i<ls.length;i++){
+            if(/^[2-5]人$/.test(norm(ls[i].innerText))) return true;
+          }
+          return false;
+        }
+
+        if(!hasPanel()){
+          return done(false, '配置面板不存在：游戏已经开始，人数/牌组只能在开始前修改');
+        }
 
         if(wantPlayers >= 2 && wantPlayers <= 5){
             if(clickOption(wantPlayers+'人')) changed.push(wantPlayers+'人');
