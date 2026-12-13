@@ -138,6 +138,17 @@ public static class RoutePlanner
         // 但不会为了省一两张牌牺牲最长链。
         const double AttachPenalty = 2.5;
 
+        /// <summary>
+        /// 彩色线缺卡时，每缺一张加多少代价。
+        ///
+        /// 为什么需要：双线路是「同一对城市、两条不同颜色的线」。
+        /// 手上红卡多就该选红线。之前完全不看颜色，
+        /// 于是会规划一条恰好排在前面但根本凑不出颜色的线，
+        /// 然后一直卡着修不了（用户反馈「双线双色要合理选择对应颜色的线」）。
+        /// 5.0 足够让它宁可多绕一节，也不去选买不起的颜色。
+        /// </summary>
+        const double ColorShortPenalty = 5.0;
+
         var dist = new Dictionary<string, double>(StringComparer.Ordinal) { [ticket.CityA] = 0 };
         var prev = new Dictionary<string, (string City, Route Route)>(StringComparer.Ordinal);
         var visited = new HashSet<string>(StringComparer.Ordinal);
@@ -170,6 +181,21 @@ public static class RoutePlanner
                 else
                 {
                     w = route.Length + (route.IsGray ? 0.5 : 0);
+
+                    // 颜色可行性：买不起的彩色线要重罚，否则会规划一条
+                    // 「看起来更短、实际凑不出这个颜色」的路线，
+                    // 最后卡在那里永远修不了。
+                    //
+                    // 双线路尤其关键：同一对城市有两条不同颜色的线，
+                    // 手上红卡多就该选红线，而不是恰好排在前面的蓝线。
+                    if (route.Color != TrainColor.Unknown &&
+                        route.Color != TrainColor.Locomotive)
+                    {
+                        var need = route.Length;
+                        var have = ColorCount(snap, route.Color) + LocoCount(snap);
+                        if (have < need)
+                            w += (need - have) * ColorShortPenalty;
+                    }
                 }
 
                 var nd = bestD + w;
@@ -194,6 +220,16 @@ public static class RoutePlanner
         }
 
         path.Reverse();
+
+        // 双线择优：Dijkstra 选中的可能是一条「恰好排前面但颜色凑不出」的线。
+        // 同一对城市若有另一条更好凑的平行线，换成它。
+        // 用户要求「双线双色要合理选择对应颜色的线」。
+        for (var i = 0; i < path.Count; i++)
+        {
+            var better = PickBetterParallel(snap, path[i]);
+            if (better != null && better.Id != path[i].Id && !mine.Contains(better.Id))
+                path[i] = better;
+        }
 
         var missing = path.Where(r => !mine.Contains(r.Id)).ToList();
         var needCars = missing.Sum(r => r.Length);
@@ -626,6 +662,71 @@ public static class RoutePlanner
     // ---------------------------------------------------------------- 双线规则
 
     /// <summary>
+    /// 在一对城市的双线里挑更该修的那条。
+    ///
+    /// 双线是「同一对城市、两条不同颜色的平行路」。
+    /// 规则上两条都空着时只能选一条（2～3 人局），
+    /// 所以**选错颜色就等于这条路废了**：
+    /// 手上红卡一堆却选了蓝线，攒够蓝卡要好几轮。
+    ///
+    /// 用户反馈：「双线双色要合理选择对应颜色的线」。
+    ///
+    /// 评分（越小越该修）：
+    ///   · 已经买得起 → 大幅优先（-100）
+    ///   · 缺几张卡 → 每张 +10
+    ///   · 灰色/彩色一律可比（灰线只要任意同色，通常更好凑）
+    /// </summary>
+    public static Route? PickBetterParallel(GameSnapshot snap, Route route)
+    {
+        if (route.ParallelCount <= 1) return route;
+
+        // 找同一对城市的所有平行线
+        var pair = snap.Routes
+            .Where(r => r.ParallelCount > 1)
+            .Where(r => (r.CityA == route.CityA && r.CityB == route.CityB) ||
+                        (r.CityA == route.CityB && r.CityB == route.CityA))
+            .ToList();
+
+        if (pair.Count <= 1) return route;
+
+        // 已被占的不考虑。
+        // 注意：OccupiedRouteIds 是探测时单独收集的列表，不会随 OwnerSeat 自动更新，
+        // 所以两个都要看——只看 OccupiedRouteIds 会漏掉「已标了 OwnerSeat 但没进列表」的情况。
+        var occupied = snap.OccupiedRouteIds.ToHashSet();
+
+        var best = pair
+            .Where(r => !occupied.Contains(r.Id) && r.OwnerSeat <= 0)
+            .OrderBy(r => ColorCost(snap, r))
+            .ThenBy(r => r.Id)
+            .FirstOrDefault();
+
+        return best ?? route;
+    }
+
+    /// <summary>
+    /// 修这条彩色线还缺几张卡（灰线按最好凑的颜色算）。
+    /// 越小越该修。已买得起返回 0。
+    /// </summary>
+    public static int ColorCost(GameSnapshot snap, Route route)
+    {
+        var loco = LocoCount(snap);
+
+        if (route.Color == TrainColor.Unknown || route.Color == TrainColor.Locomotive)
+        {
+            // 灰线：任意一种颜色凑够就行，取最富裕的那种
+            var bestHave = snap.Hand
+                .Where(h => h.Color != TrainColor.Locomotive)
+                .Select(h => h.Count)
+                .DefaultIfEmpty(0)
+                .Max();
+            return Math.Max(0, route.Length - (bestHave + loco));
+        }
+
+        var have = ColorCount(snap, route.Color) + loco;
+        return Math.Max(0, route.Length - have);
+    }
+
+    /// <summary>
     /// 一对城市的双线是否已被占用（2～3 人局时双线只能占 1 条）。
     ///
     /// 规则：2～3 人局，相邻城市之间的两条平行路只能修其中一条；
@@ -696,9 +797,16 @@ public static class RoutePlanner
     }
 
     /// <summary>手上有足够同色（含火车头万能）来修这条路。</summary>
+    /// <summary>手上某个颜色的车卡张数。</summary>
+    private static int ColorCount(GameSnapshot snap, TrainColor color)
+        => snap.Hand.FirstOrDefault(h => h.Color == color)?.Count ?? 0;
+
+    /// <summary>手上火车头（万能）张数。</summary>
+    private static int LocoCount(GameSnapshot snap)
+        => ColorCount(snap, TrainColor.Locomotive);
+
     public static bool CanAfford(GameSnapshot snap, Route route)
-    {
-        if (route.Length <= 0) return false;
+    {        if (route.Length <= 0) return false;
 
         var hand = snap.Hand.ToDictionary(h => h.Color, h => h.Count);
         var loco = hand.TryGetValue(TrainColor.Locomotive, out var l) ? l : 0;

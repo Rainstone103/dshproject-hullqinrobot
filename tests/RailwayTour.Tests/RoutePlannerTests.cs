@@ -157,6 +157,10 @@ public class RoutePlannerTests
         snap.Routes.Add(R(2, "A", "C", 3));
         snap.Routes.Add(R(3, "C", "B", 3));
 
+        // 给足蓝卡：否则「颜色可行性」逻辑会认为蓝线买不起，
+        // 改去规划两条灰线（那是正确行为，但不是本测试要验证的）。
+        snap.Hand.Add(new HandCard { Color = TrainColor.Blue, Count = 10 });
+
         var path = RoutePlanner.ShortestPath(snap, new HashSet<int>(), "A", "B");
 
         // 直连 3 节彩路 优于 绕 6 节
