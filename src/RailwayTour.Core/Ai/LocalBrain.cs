@@ -69,7 +69,22 @@ public static class LocalBrain
 
         var handTotal = snap.Hand.Sum(h => h.Count);
 
-        // 2) 明牌里有「能立刻推进计划」的颜色 → 抽明卡（确定性最高）
+        // 2) 车票已完成/即将完成且车卡充足 → 优先去接新票。
+        //
+        // 用户要求：「ai 在所有车票全部或即将完成且车卡充足，应该可以去接车票。
+        //           接车票前先衡量该车票所属进路最优解，再决定」
+        //
+        // 这个判断必须放在「抽车卡」之前！
+        // 以前它在最后面，而前面的「赌暗卡」是无条件 return，
+        // 所以永远走不到这里——票做完了还在傻抽车卡，白耗回合。
+        if (actions.Contains("DrawTickets") && ShouldDrawTickets(snap))
+            return new GameAction
+            {
+                Kind = ActionKind.DrawTickets,
+                Reasoning = TicketsDrawReason(snap)
+            };
+
+        // 3) 明牌里有「能立刻推进计划」的颜色 → 抽明卡（确定性最高）
         //    判据：拿这张后，手上该色就够修某条候选路了
         var best = PickMostNeededColor(snap);
         var takesMeSomewhere = best is { } bc && GetsCloserToARoute(snap, bc);
@@ -84,7 +99,7 @@ public static class LocalBrain
                 return FaceUp(best.Value, $"手牌只有 {handTotal} 张，拿最缺的{best.Value.ToChinese()}色");
         }
 
-        // 3) 明牌帮不上忙 → 赌暗卡
+        // 4) 明牌帮不上忙 → 赌暗卡
         //    这是有意识的赌：牌堆里任何颜色都可能来，用来补「明牌没有的颜色」。
         if (actions.Contains("TakeBlind"))
         {
@@ -93,14 +108,6 @@ public static class LocalBrain
                 : "明牌都不在计划里，赌暗卡补颜色";
             return Blind(why);
         }
-
-        // 4) 没路可修、牌也不想拿 → 抽车票找目标
-        if (actions.Contains("DrawTickets") && snap.MyTickets.Count < 6)
-            return new GameAction
-            {
-                Kind = ActionKind.DrawTickets,
-                Reasoning = "本地算法：手头车票不多，抽三张找长途目标"
-            };
 
         // 5) 兜底补牌
         if (actions.Contains("TakeFaceUp"))
@@ -289,23 +296,150 @@ public static class LocalBrain
         return scored.Count > 0 ? scored[0].Color : null;
     }
 
-    /// <summary>选票阶段：保留分数最高的两张。</summary>
+    /// <summary>
+    /// 是否该主动去接新票。
+    ///
+    /// 用户要求：「所有车票全部或即将完成且车卡充足，应该可以去接车票。
+    ///           接车票前先衡量该车票所属进路最优解，再决定」
+    ///
+    /// 三个条件同时满足才去接：
+    ///   1. 手头票「即将完成」：剩余要修的车卡数 ≤ 一个可接受阈值
+    ///   2. 车卡充足：手上卡数够修完剩下的活，还有富余
+    ///   3. 票数没到上限（避免无限接票导致一张都完不成）
+    /// </summary>
+    private static bool ShouldDrawTickets(GameSnapshot snap)
+    {
+        // 票数上限：接太多会摊薄资源，一张都做不完
+        const int MaxTickets = 6;
+        if (snap.MyTickets.Count >= MaxTickets) return false;
+
+        // 手上没有票（比如刚被清空）→ 必须接
+        if (snap.MyTickets.Count == 0) return true;
+
+        var hand = snap.Hand.Sum(h => h.Count);
+        var remaining = RemainingWork(snap);   // 还要修几节
+        var cars = snap.MyTrainCars;
+
+        // 车厢快用完（≤ 6）就别接新票了，做不完
+        if (cars <= 6) return false;
+
+        // 完全没有剩余工作（全做完了）→ 直接接
+        if (remaining == 0) return true;
+
+        // 条件一：即将完成 —— 剩余工作量不超过「手上车卡」的一半
+        // （说明现有的票基本能靠现有资源收尾）
+        var nearlyDone = remaining <= Math.Max(2, hand / 2);
+
+        // 条件二：车卡充足 —— 手上卡数够修完剩余，还多出至少 3 张
+        var plentyCards = hand >= remaining + 3;
+
+        return nearlyDone && plentyCards;
+    }
+
+    /// <summary>手头所有票加起来还要新修几节。</summary>
+    private static int RemainingWork(GameSnapshot snap)
+    {
+        var total = 0;
+        foreach (var t in snap.MyTickets)
+        {
+            var plan = RoutePlanner.PlanTicket(snap, t);
+            if (plan != null) total += plan.NeedCars;
+        }
+        return total;
+    }
+
+    /// <summary>接车票的理由，写清楚为什么现在接。</summary>
+    private static string TicketsDrawReason(GameSnapshot snap)
+    {
+        var remaining = RemainingWork(snap);
+        var hand = snap.Hand.Sum(h => h.Count);
+
+        if (snap.MyTickets.Count == 0)
+            return "本地算法：手上没有车票，抽三张找目标";
+
+        if (remaining == 0)
+            return $"本地算法：手头 {snap.MyTickets.Count} 张票都已完成，抽新票继续赚分";
+
+        return $"本地算法：票快做完了（还差 {remaining} 节，手上 {hand} 张卡），" +
+               $"抽新票接活";
+    }
+
+    /// <summary>
+    /// 选票阶段：先评估每张票的进路，再决定保留哪几张。
+    ///
+    /// 用户要求：
+    ///   · 接车票前先衡量该车票所属进路最优解，再决定
+    ///   · 增加车票时，三选 1~3；初始选择车票时，3 选 2~3
+    ///
+    /// 以前只看 Points 排序取前 2 张，完全不看「这张票好不好完成」。
+    /// 结果会留下高分但根本修不通的票（终点被对手堵死、要绕半个地图），
+    /// 最后扣分。
+    ///
+    /// 评分 = 分数 / (1 + 需要新修的车卡数) —— 单位成本收益。
+    /// 已经能连通的票（NeedCars=0）权重极高，优先拿。
+    /// </summary>
     private static GameAction? DecideTickets(GameSnapshot snap)
     {
         var offered = snap.OfferedTickets;
         if (offered.Count < 2) return null;
 
-        var keep = offered
-            .OrderByDescending(t => t.Points)
-            .Take(2)
-            .Select(t => t.Id)
+        // 初始选票（开局）要求至少 2 张；追加车票时至少 1 张。
+        // 用 IsInitialTicketChoice 区分：开局时手上还没有票。
+        var isInitial = snap.MyTickets.Count == 0;
+        var minKeep = isInitial ? 2 : 1;
+
+        var scored = new List<(Ticket Ticket, double Score, int NeedCars, bool Reachable)>();
+
+        foreach (var t in offered)
+        {
+            // 评估进路：这条票要新修几节、是否根本修不通
+            var plan = RoutePlanner.PlanTicket(snap, t);
+
+            if (plan == null)
+            {
+                // 连不上（终点被对手完全封死）→ 不拿
+                scored.Add((t, -1, int.MaxValue, false));
+                continue;
+            }
+
+            var need = plan.NeedCars;
+
+            // 单位成本收益。NeedCars=0 表示已经连通，给一个很高的常数。
+            var score = need <= 0
+                ? t.Points * 10.0
+                : t.Points / (1.0 + need);
+
+            scored.Add((t, score, need, true));
+        }
+
+        var keep = scored
+            .Where(x => x.Reachable)
+            .OrderByDescending(x => x.Score)
+            .ThenByDescending(x => x.Ticket.Points)
+            .Take(Math.Max(minKeep, Math.Min(3, scored.Count(x => x.Reachable))))
+            .Select(x => x.Ticket.Id)
             .ToList();
+
+        // 万一全都不通（极端局面），至少留分数最高的，别空手
+        if (keep.Count < minKeep)
+        {
+            keep = offered
+                .OrderByDescending(t => t.Points)
+                .Take(minKeep)
+                .Select(t => t.Id)
+                .ToList();
+        }
+
+        var detail = string.Join("、", scored
+            .Where(x => x.Reachable && keep.Contains(x.Ticket.Id))
+            .OrderByDescending(x => x.Score)
+            .Select(x => $"{x.Ticket.CityA}↔{x.Ticket.CityB}({x.Ticket.Points}分,需{x.NeedCars}节)"));
 
         return new GameAction
         {
             Kind = ActionKind.KeepTickets,
             TicketIds = keep,
-            Reasoning = $"本地算法：保留分数最高的 {keep.Count} 张车票"
+            Reasoning = $"本地算法：按进路性价比留 {keep.Count} 张 → {detail}"
         };
     }
 }
