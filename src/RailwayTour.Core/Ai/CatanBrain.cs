@@ -313,17 +313,21 @@ public static class CatanBrain
         return scored.OrderByDescending(s => s.Score).Select(s => (int?)s.Idx).FirstOrDefault();
     }
 
-    /// <summary>目标点附近有没有我的村庄/城市（接上去就是扩张）。</summary>
+    /// <summary>
+    /// 目标点附近有没有我的道路/村庄/城市（接上去就是扩张）。
+    /// 距离判定用 CatanLongestRoad 的动态格距，避免写死像素值。
+    /// </summary>
     private static int EdgeBonus(CatanSnapshot snap, CatanTarget t)
     {
         var n = 0;
+
         foreach (var b in snap.Villages.Concat(snap.Cities))
         {
             if (!b.IsMine) continue;
-            var dx = b.X - t.X;
-            var dy = b.Y - t.Y;
-            if (dx * dx + dy * dy <= 34 * 34) n++;
+            if (CatanLongestRoad.Distance(b, new CatanBuilding { X = t.X, Y = t.Y }) <= CatanLongestRoad.NearDistance(snap))
+                n++;
         }
+
         return n;
     }
 

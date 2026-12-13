@@ -23,8 +23,58 @@ public static class CatanLongestRoad
     /// <summary>拿到最长道路奖励所需的最少连续条数。</summary>
     public const int MinForBonus = 5;
 
-    /// <summary>两条路端点距离小于这个值就算相连（屏幕像素）。</summary>
-    private const int JoinDistance = 34;
+    /// <summary>
+    /// 兜底的相连判定阈值（屏幕像素）。
+    ///
+    /// 只在推不出格距时使用——比如棋盘上只有 1 条路、
+    /// 或者坐标全是同一个点（探测失败）。
+    /// </summary>
+    private const int FallbackJoinDistance = 34;
+
+    /// <summary>
+    /// 从棋盘上所有道路的坐标分布推断「六边形边长」（屏幕像素）。
+    ///
+    /// 为什么需要动态算：卡坦棋盘可以缩放，写死 34px 在大棋盘上
+    /// 会把相邻的路判成不相连（最长链算短了），在小棋盘上又会把
+    /// 相隔一格的路判成相连（最长链算长了）。两种都会让 AI 的
+    /// 「+2 分」规划跑偏。
+    ///
+    /// 做法：卡坦的道路都是六边形网格的边，相邻两条路中心之间的距离
+    /// 恰好等于格距（六边形边长）。所以取所有道路两两距离的
+    /// **最小值**作为格距估计——最小值对应的一定是最近的一对相邻路。
+    ///
+    /// 兜底策略（用户要求「原方案兜底」）：
+    ///   · 道路少于 2 条 → 用 FallbackJoinDistance
+    ///   · 最小距离异常（0 或过大）→ 用 FallbackJoinDistance
+    ///   · 算出来的格距仍然按 1.45 倍作为相连阈值（相邻路允许少量像素误差）
+    /// </summary>
+    private static double EstimateJoinDistance(IReadOnlyList<CatanBuilding> roads)
+    {
+        if (roads.Count < 2) return FallbackJoinDistance;
+
+        var min = double.MaxValue;
+
+        for (var i = 0; i < roads.Count; i++)
+        {
+            for (var j = i + 1; j < roads.Count; j++)
+            {
+                var d = Distance(roads[i], roads[j]);
+                if (d > 0 && d < min) min = d;
+            }
+        }
+
+        // 推不出合理格距 → 兜底
+        if (min == double.MaxValue || min <= 0) return FallbackJoinDistance;
+
+        // 卡坦格距在常见缩放下大约 18~60px；超出范围说明坐标不可靠
+        if (min < 8 || min > 120) return FallbackJoinDistance;
+
+        // 相邻道路中心距 = 格距；允许 45% 的像素误差
+        return min * 1.45;
+    }
+
+    /// <summary>当前棋盘推断出的相连判定距离（像素）。</summary>
+    public static double NearDistance(CatanSnapshot snap) => EstimateJoinDistance(snap.Roads);
 
     /// <summary>只算我的道路。</summary>
     private static List<CatanBuilding> MyRoads(CatanSnapshot snap)
@@ -45,7 +95,10 @@ public static class CatanLongestRoad
         if (extra != null) roads.Add(extra);
         if (roads.Count == 0) return 0;
 
-        // 建邻接：两条路端点靠近即视为相连
+        // 动态格距（原方案兜底）
+        var join = EstimateJoinDistance(roads);
+
+        // 建邻接：两条路中心距在格距容差内即视为相连
         var adj = new Dictionary<int, List<int>>();
         for (var i = 0; i < roads.Count; i++) adj[i] = new List<int>();
 
@@ -53,7 +106,7 @@ public static class CatanLongestRoad
         {
             for (var j = i + 1; j < roads.Count; j++)
             {
-                if (Distance(roads[i], roads[j]) > JoinDistance) continue;
+                if (Distance(roads[i], roads[j]) > join) continue;
                 adj[i].Add(j);
                 adj[j].Add(i);
             }
@@ -84,7 +137,35 @@ public static class CatanLongestRoad
         return best;
     }
 
-    private static double Distance(CatanBuilding a, CatanBuilding b)
+    /// <summary>
+    /// 判断某个坐标是否落在我的道路/建筑邻域内（同一套动态格距）。
+    /// 供 CatanBrain 判断「这条路接不接得上我的网络」。
+    /// </summary>
+    public static bool IsNear(CatanSnapshot snap, int x, int y, bool includeBuildings = true)
+    {
+        var roads = snap.Roads.ToList();
+        var join = EstimateJoinDistance(roads);
+        var probe = new CatanBuilding { X = x, Y = y };
+
+        foreach (var r in roads)
+        {
+            if (Distance(r, probe) <= join) return true;
+        }
+
+        if (includeBuildings)
+        {
+            foreach (var b in snap.Villages.Concat(snap.Cities))
+            {
+                if (!b.IsMine) continue;
+                if (Distance(b, probe) <= join) return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>两条路之间的像素距离。</summary>
+    public static double Distance(CatanBuilding a, CatanBuilding b)
     {
         var dx = a.X - b.X;
         var dy = a.Y - b.Y;
