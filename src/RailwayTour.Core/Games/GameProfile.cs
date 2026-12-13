@@ -23,6 +23,13 @@ public sealed class GameProfile
     /// <summary>房主开局时可选的牌组（空表示该游戏无此选项）。</summary>
     public IReadOnlyList<string> DeckOptions { get; init; } = Array.Empty<string>();
 
+    /// <summary>
+    /// 可选地图尺寸（空表示该游戏无此选项）。
+    ///
+    /// 目前只有卡坦岛有：小地图（建议2-4人）/ 中地图（5-6人）/ 大地图（7-8人）。
+    /// </summary>
+    public IReadOnlyList<string> SizeOptions { get; init; } = Array.Empty<string>();
+
     /// <summary>可选人数。</summary>
     public IReadOnlyList<int> PlayerCounts { get; init; } = new[] { 2, 3, 4, 5 };
 
@@ -80,7 +87,15 @@ public sealed class GameProfile
         BaseUrl = "https://game.hullqin.cn/ktd",
         Implemented = true,
         Note = "卡坦岛：修村庄/城市/道路要花资源，建造靠点地图。",
-        PlayerCounts = new[] { 2, 3, 4, 5, 6, 7, 8 }
+        PlayerCounts = new[] { 2, 3, 4, 5, 6, 7, 8 },
+        // 地图尺寸：页面上是三选一，文字带人数建议。
+        // 小地图建议 2-4 人，中地图 5-6 人，大地图 7-8 人。
+        SizeOptions = new[]
+        {
+            "小地图（建议2-4人）",
+            "中地图（建议5-6人）",
+            "大地图（建议7-8人）"
+        }
     };
 
     public static readonly GameProfile RailwayUs = new()
@@ -113,7 +128,8 @@ public sealed class GameProfile
         },
         Implemented = true,
         Note = "牛头王：每人暗选一张牌同时翻开，按大小接龙，接到第 6 张要吃下整行。",
-        PlayerCounts = new[] { 2, 3, 4, 5, 6, 7, 8, 9, 10 }
+        // 牛头王最多支持 16 人
+        PlayerCounts = new[] { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }
     };
 
     public static IReadOnlyList<GameProfile> All { get; } = new[] { RailwayUs, RailwayEu, Catan, Nimmt };

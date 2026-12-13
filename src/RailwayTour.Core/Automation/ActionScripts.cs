@@ -92,6 +92,41 @@ public static class ActionScripts
           }
           return pred();
         }
+
+        // 按前缀匹配选项（用于「中地图（建议5-6人）」这类带后缀的选项）。
+        function clickOptionStartsWith(prefix){
+          function findLabel(){
+            var ls = [].slice.call(document.querySelectorAll('label, [role=radio]'));
+            for(var i=0;i<ls.length;i++){
+              if(norm(ls[i].innerText).indexOf(prefix) === 0) return ls[i];
+            }
+            return null;
+          }
+          function isOn(lab){
+            if(!lab) return false;
+            var inp = lab.querySelector('input');
+            if(inp) return inp.checked === true;
+            var box = lab.querySelector('.choice-option');
+            return !!(box && box.classList.contains('primary'));
+          }
+
+          var lab = findLabel();
+          if(!lab) return false;
+          if(isOn(lab)) return true;
+
+          var targets = [lab];
+          var inner = lab.querySelector('.choice-option') || lab.querySelector('.choice-option-label');
+          if(inner) targets.push(inner);
+          var inp = lab.querySelector('input');
+          if(inp) targets.push(inp);
+
+          for(var k=0;k<targets.length;k++){
+            realClick(targets[k]);
+            if(isOn(lab)) return true;
+          }
+
+          return waitFor(function(){ return isOn(findLabel()); }, 2000);
+        }
         """;
 
     /// <summary>进入房间：设置输入框并点“进入房间”。</summary>
@@ -133,12 +168,13 @@ public static class ActionScripts
         return done(true,'目标座位不可用，已坐最小可坐座位');
         """);
 
-    /// <summary>房主修改本局配置（人数 / 牌组），不开始游戏。</summary>
-    public static string ConfigureGame(int players, string? deck) => Wrap($$"""
+    /// <summary>房主修改本局配置（人数 / 牌组 / 地图尺寸），不开始游戏。</summary>
+    public static string ConfigureGame(int players, string? deck, string? size = null) => Wrap($$"""
         var changed = [];
         var failed = [];
         var wantPlayers = {{players}};
         var wantDeck = {{Js(deck ?? string.Empty)}};
+        var wantSize = {{Js(size ?? string.Empty)}};
 
         // 先判断配置面板在不在。
         // 面板只在「还没开始游戏」时存在；开始后 React 会把它整个移除，
@@ -148,7 +184,7 @@ public static class ActionScripts
           if(document.querySelector('.game-settings')) return true;
           var ls = [].slice.call(document.querySelectorAll('label, [role=radio]'));
           for(var i=0;i<ls.length;i++){
-            if(/^[2-5]人$/.test(norm(ls[i].innerText))) return true;
+            if(/^([2-9]|1[0-6])人$/.test(norm(ls[i].innerText))) return true;
           }
           return false;
         }
@@ -157,13 +193,19 @@ public static class ActionScripts
           return done(false, '配置面板不存在：游戏已经开始，人数/牌组只能在开始前修改');
         }
 
-        if(wantPlayers >= 2 && wantPlayers <= 5){
+        if(wantPlayers >= 2 && wantPlayers <= 16){
             if(clickOption(wantPlayers+'人')) changed.push(wantPlayers+'人');
             else failed.push(wantPlayers+'人');
         }
         if(wantDeck){
             if(clickOption(wantDeck)) changed.push(wantDeck);
             else failed.push(wantDeck);
+        }
+        // 卡坦岛地图尺寸（小/中/大）。选项文字带人数建议，
+        // 例如「中地图（建议5-6人）」，所以按前缀匹配。
+        if(wantSize){
+            if(clickOptionStartsWith(wantSize)) changed.push(wantSize);
+            else failed.push(wantSize);
         }
 
         // 必须如实反映结果：之前 clickOption 只检查「找到元素」就返回 true，
@@ -176,20 +218,25 @@ public static class ActionScripts
         return done(true, changed.join(' / '));
         """);
 
-    /// <summary>房主开始游戏（可指定人数与牌组）。</summary>
-    public static string StartGame(int players, string? deck) => Wrap($$"""
+    /// <summary>房主开始游戏（可指定人数、牌组、地图尺寸）。</summary>
+    public static string StartGame(int players, string? deck, string? size = null) => Wrap($$"""
         var wantPlayers = {{players}};
         var wantDeck = {{Js(deck ?? string.Empty)}};
+        var wantSize = {{Js(size ?? string.Empty)}};
 
         var notes = [];
         var failed = [];
-        if(wantPlayers >= 2 && wantPlayers <= 5){
+        if(wantPlayers >= 2 && wantPlayers <= 16){
             if(clickOption(wantPlayers+'人')) notes.push('人数='+wantPlayers);
             else failed.push(wantPlayers+'人');
         }
         if(wantDeck){
             if(clickOption(wantDeck)) notes.push('牌组='+wantDeck);
             else failed.push(wantDeck);
+        }
+        if(wantSize){
+            if(clickOptionStartsWith(wantSize)) notes.push('地图='+wantSize);
+            else failed.push(wantSize);
         }
 
         // 配置没改成功就别急着开始，否则开出来的局人数不对

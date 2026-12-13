@@ -396,6 +396,13 @@ public partial class MainWindow : Window
         DeckCombo.ItemsSource = p.DeckOptions.Count > 0 ? p.DeckOptions : null;
         if (p.DeckOptions.Count > 0) DeckCombo.SelectedIndex = 0;
 
+        // 地图尺寸（目前只有卡坦岛有：小/中/大）。
+        // 没有该选项的游戏把整块面板隐藏，避免出现一个空下拉框。
+        var hasSize = p.SizeOptions.Count > 0;
+        SizePanel.Visibility = hasSize ? Visibility.Visible : Visibility.Collapsed;
+        SizeCombo.ItemsSource = hasSize ? p.SizeOptions : null;
+        if (hasSize) SizeCombo.SelectedIndex = 0;
+
         ModeNote.Text = p.Implemented
             ? $"{p.BaseUrl}  ·  牌组：{string.Join(" / ", p.DeckOptions)}"
             : $"⚠ {p.Note}";
@@ -828,8 +835,10 @@ public partial class MainWindow : Window
         var hasPlayer = _playerSlot != null ? 1 : 0;
         var natural = ais + hasPlayer;
 
-        // 上限按游戏来：卡坦岛 2..8，铁路 2..5
-        var max = _profile.Kind == GameKind.Catan ? 8 : 5;
+        // 上限按游戏来：卡坦岛 2..8，牛头王 2..16，铁路 2..5。
+        // 从 profile 取，别再硬编码——牛头王后来扩到 16 人，
+        // 硬编码 5/8 会把它截断。
+        var max = _profile.PlayerCounts.Count > 0 ? _profile.PlayerCounts.Max() : 5;
         if (natural < 2) natural = 2;
         if (natural > max) natural = max;
 
@@ -910,7 +919,8 @@ public partial class MainWindow : Window
                 // 所以重试两次，而不是一次失败就跳到下一个窗口。
                 for (var attempt = 1; attempt <= 2; attempt++)
                 {
-                    var raw = await slot.Browser.ExecuteAsync(ActionScripts.ConfigureGame(players, deck));
+                    var size = SizeCombo.SelectedItem as string;
+                    var raw = await slot.Browser.ExecuteAsync(ActionScripts.ConfigureGame(players, deck, size));
                     if (IsOkRaw(raw))
                     {
                         Log($"[{slot.DisplayName}] 应用配置: {raw}");
@@ -964,7 +974,8 @@ public partial class MainWindow : Window
         {
             try
             {
-                var raw = await slot.Browser.ExecuteAsync(ActionScripts.StartGame(want, deck));
+                var size = SizeCombo.SelectedItem as string;
+                var raw = await slot.Browser.ExecuteAsync(ActionScripts.StartGame(want, deck, size));
                 if (IsOkRaw(raw))
                 {
                     Log($"[{slot.DisplayName}] 开始游戏: {raw}");
