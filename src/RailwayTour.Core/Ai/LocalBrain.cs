@@ -144,57 +144,64 @@ public static class LocalBrain
     };
 
     /// <summary>
-    /// 选一条值得修的路：能付得起、分数高、节数长优先。
-    /// 评分 = 得分 * 10 + 节数，避免为了 1 分短途浪费车卡。
+    /// 选一条该修的路。
+    ///
+    /// 以前只看「得分×10 + 节数」，完全不看车票——用户看到的乱象：
+    /// 车票是「洛杉矶→纽约」「芝加哥→圣菲」，AI 却修
+    /// 「洛杉矶→拉斯维加斯」和「艾尔帕索→圣菲」这种毫不相干的路。
+    ///
+    /// 现在先让 RoutePlanner 按车票规划出整条路径，只在计划内挑路；
+    /// 计划为空（比如还没抽票）才退回「性价比」排序。
     /// </summary>
     private static GameAction? PickBestRoute(GameSnapshot snap, IReadOnlyCollection<int>? skip = null)
     {
         var occupied = snap.OccupiedRouteIds.ToHashSet();
         var blocked = skip?.ToHashSet() ?? new HashSet<int>();
 
+        // 1) 按车票规划
+        var plan = RoutePlanner.BuildPlan(snap)
+            .Where(p => !occupied.Contains(p.Route.Id) && !blocked.Contains(p.Route.Id))
+            .ToList();
+
+        if (plan.Count > 0)
+        {
+            var route = RoutePlanner.PickNextRoute(snap, plan);
+            if (route != null)
+            {
+                var pay = PickPayColor(snap, route);
+                var why = plan.FirstOrDefault(p => p.Route.Id == route.Id);
+                var tag = why == null ? "" : $"，服务车票 {why.TicketText}";
+                return new GameAction
+                {
+                    Kind = ActionKind.ClaimRoute,
+                    RouteId = route.Id,
+                    UseColor = pay,
+                    Reasoning = $"本地算法：按车票规划修 {route}{tag}"
+                };
+            }
+        }
+
+        // 2) 没有车票计划 → 退回性价比（但至少要连着自己的网）
         var best = snap.Routes
             .Where(r => !occupied.Contains(r.Id))
             .Where(r => !blocked.Contains(r.Id))
-            .Where(r => CanAfford(snap, r))
+            .Where(r => RoutePlanner.CanAfford(snap, r))
             .OrderByDescending(r => r.Points * 10 + r.Length)
             .FirstOrDefault();
 
         if (best == null) return null;
 
-        var pay = PickPayColor(snap, best);
+        var pay2 = PickPayColor(snap, best);
         return new GameAction
         {
             Kind = ActionKind.ClaimRoute,
             RouteId = best.Id,
-            UseColor = pay,
-            Reasoning = $"本地算法：修 {best}（{best.Points} 分）"
+            UseColor = pay2,
+            Reasoning = $"本地算法：修 {best}（{best.Points} 分，暂无车票规划）"
         };
     }
 
-    /// <summary>手上是否有足够同色（含火车头万能）来修这条路。</summary>
-    private static bool CanAfford(GameSnapshot snap, Route route)
-    {
-        if (route.Length <= 0) return false;
 
-        var hand = snap.Hand.ToDictionary(h => h.Color, h => h.Count);
-        var loco = hand.TryGetValue(TrainColor.Locomotive, out var l) ? l : 0;
-
-        // 灰路：任意单色都行，只要某色 + 火车头够
-        foreach (var kv in hand)
-        {
-            if (kv.Key == TrainColor.Locomotive) continue;
-            if (kv.Value + loco >= route.Length) return true;
-        }
-
-        // 彩色路：必须对应颜色
-        if (route.Color != TrainColor.Unknown && route.Color != TrainColor.Locomotive)
-        {
-            var own = hand.TryGetValue(route.Color, out var n) ? n : 0;
-            return own + loco >= route.Length;
-        }
-
-        return loco >= route.Length;
-    }
 
     /// <summary>挑一种支付颜色：优先用数量刚好够的颜色，把火车头省下来。</summary>
     private static TrainColor? PickPayColor(GameSnapshot snap, Route route)

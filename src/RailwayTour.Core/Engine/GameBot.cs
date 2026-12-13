@@ -52,6 +52,15 @@ public sealed class GameBot : IGameBot
     private readonly Dictionary<TrainColor, int> _paymentReserve = new();
     private readonly List<ChatTurn> _history = new();
 
+    /// <summary>
+    /// 这个 AI 独立的上下文与临时笔记。
+    ///
+    /// 每个 Bot 实例一份，互不干扰；纯内存、不落盘，
+    /// 对局结束或关闭应用时随之消失（用户要求）。
+    /// 上下文用到 80% 时自动压缩：早期对话折叠进笔记，只留最近几轮。
+    /// </summary>
+    private AiMemory? _memory;
+
     private int _stepIndex;
 
     public GameBot(
@@ -728,7 +737,7 @@ public sealed class GameBot : IGameBot
             return null;
         }
 
-        var userPrompt = PromptBuilder.BuildUserPrompt(snap, _history);
+        var userPrompt = PromptBuilder.BuildUserPrompt(snap, _memory?.Turns ?? _history, _memory?.Notes, Options.DeckName);
         var reply = await _ai.ChatAsync(Options.Model, PromptBuilder.SystemPrompt, userPrompt, ct);
 
         if (!reply.Success)
@@ -754,6 +763,30 @@ public sealed class GameBot : IGameBot
             action.Reasoning = Truncate(reply.Content!, 400);
 
         return action;
+    }
+
+    /// <summary>
+    /// 上下文用到 80% 就压缩，给后面几轮腾出空间。
+    ///
+    /// 只在真到阈值时才动手，平时不产生任何开销。
+    /// 压缩不碰笔记——笔记是 AI 自己记重点的地方。
+    /// </summary>
+    private async Task TryCompactAsync()
+    {
+        if (_memory == null) return;
+
+        var ratio = _memory.UsageRatio(
+            PromptBuilder.SystemPrompt.Length,
+            4000);   // 用户 prompt 粗估 4KB
+
+        if (ratio < AiMemory.CompactThreshold) return;
+
+        var r = _memory.Compact();
+        if (r.Compacted)
+        {
+            await _log($"  [{Options.Nickname}] 🗜 上下文用到 {ratio:P0}，{r.Message}" +
+                       $"（笔记 {r.NotesBytes / 1024}KB）");
+        }
     }
 
     private static GameAction FallbackAction(GameSnapshot snap, bool ticketPhase)
@@ -828,6 +861,18 @@ public sealed class GameBot : IGameBot
 
         _history.Add(new ChatTurn(Options.Nickname, actionText));
         if (_history.Count > 20) _history.RemoveRange(0, _history.Count - 20);
+
+        // 记进这个 AI 自己的上下文，必要时压缩（到 80% 触发）
+        _memory ??= new AiMemory(Options.Nickname, Options.Model.ContextWindow);
+        _memory.AddTurn(Options.Nickname, actionText);
+        await TryCompactAsync();
+
+        // AI 主动记的重点写进自己的笔记
+        if (!string.IsNullOrWhiteSpace(action.Note))
+        {
+            _memory.AddNote(action.Note!);
+            await _log($"  [{Options.Nickname}] 📝 记下：{Truncate(action.Note!, 120)}");
+        }
 
         await _log($"  [{Options.Nickname}] {actionText} → {(ok ? "成功" : "失败")}");
         if (!string.IsNullOrWhiteSpace(action.Reasoning))

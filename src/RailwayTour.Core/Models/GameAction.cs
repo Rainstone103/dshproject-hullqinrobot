@@ -60,6 +60,16 @@ public sealed class GameAction
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Reasoning { get; set; }
 
+    /// <summary>
+    /// AI 想记进自己笔记的重点（可选）。
+    ///
+    /// 笔记是每个 AI 独立的草稿本（临时、内存、最多 512 KiB），
+    /// 用来记跨回合要做的事，例如「攒 6 张蓝修芝加哥→纽约」。
+    /// 和上下文压缩无关：压缩只管对话历史，笔记由 AI 自己决定记什么。
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Note { get; set; }
+
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,

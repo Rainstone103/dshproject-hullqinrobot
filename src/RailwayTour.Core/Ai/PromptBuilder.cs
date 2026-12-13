@@ -17,6 +17,40 @@ public static class PromptBuilder
 - 游戏在某位玩家车箱 ≤2 时进入最后一轮，之后每人再走一次结束。
 - 最长连续路线额外 +10 分（并列都加）。
 
+【牌组模式（每次开局可能不同，务必按当前模式调整策略）】
+
+· 基础（Base）
+  30 张车票，最长路线奖励 +10 分。
+  策略：稳扎稳打，优先连成一条主干线，顺带完成顺路的票。
+
+· 1910
+  只用 1910 新票（35 张，很多原本没票的城市如拉斯维加斯、华盛顿现在有票）。
+  奖励卡换成 **Globetrotter：完成车票数量最多的人 +15 分**（不是最长路线）。
+  策略：**重数量轻长度**——宁可多完成几张短票，也不要死磕一张超长票。
+  因为奖励看的是「完成张数」，多拿票、多完成是正收益。
+
+· 超级游戏（Mega Game）
+  基础 + 1910 两套票合并（约 69 张），**开局发 5 张、至少留 3 张**；
+  之后抽票**一次抽 4 张**（不是 3 张），仍只需留 1 张。
+  同时有最长路线 +10 和 Globetrotter +15 两个奖励。
+  策略：选择更多，容易凑出「一张票顺路带出另一张」的组合；
+  开局留 3 张时优先挑能共用同一段主干线的票。
+
+· 大都市（Big Cities）
+  只用「大都市」票，每张票至少涉及一个大城市（芝加哥、纽约等）。
+  **开局发 5 张、至少留 2 张**；之后抽票一次抽 4 张。
+  策略：大城市是交通枢纽，抢占通往大城市的干线价值极高；
+  因为所有人都在抢同一批枢纽，**早抢关键路段**比攒长路更重要。
+
+· 传奇角色（若开启）
+  开局公开逆序选角，每人一种特殊能力：
+  - Arsène Lupin：每局一次，把要修的路当作灰路（可用任意单色）。
+  - Captain Nemo：每局一次，一回合最多打出 7 张牌，连修一段连续路径。
+  - Irene Adler：算分前可弃掉最多 2 张未完成的车票，不扣分。
+  - Phileas Fogg：每局一次，抢走别人已修的一条路（仍需按正常规则付牌）。
+  - Mina Harker：每回合修路时，可把一对同色牌当火车头用。
+  策略：这些能力是「一次性大牌」，留到关键处用（抢枢纽、补最后一段、弃掉必亏的票）。
+
 【输出要求】
 只输出一个 JSON 对象，不要 Markdown、不要解释文字。字段：
 {
@@ -46,10 +80,12 @@ public static class PromptBuilder
 - 不确定时选择 Wait，绝不要编造 id。
 """;
 
-    public static string BuildUserPrompt(GameSnapshot snap, IReadOnlyList<ChatTurn>? history = null)
+    public static string BuildUserPrompt(GameSnapshot snap, IReadOnlyList<ChatTurn>? history = null, string? notes = null, string? deckName = null)
     {
         var sb = new StringBuilder();
         sb.AppendLine("【当前局面】");
+        if (!string.IsNullOrWhiteSpace(deckName))
+            sb.AppendLine($"牌组模式: {deckName}（按该模式的策略打，见系统提示里的模式说明）");
         sb.AppendLine($"阶段: {DescribePhase(snap.Phase)}");
         sb.AppendLine($"房间: {snap.RoomId}  轮到我: {(snap.IsMyTurn ? "是" : "否")}");
         if (!string.IsNullOrWhiteSpace(snap.TurnText)) sb.AppendLine($"回合提示: {snap.TurnText}");
@@ -107,6 +143,13 @@ public static class PromptBuilder
             sb.AppendLine("【最近几步】");
             foreach (var h in history.TakeLast(8))
                 sb.AppendLine($"- {h.Speaker}: {h.Text}");
+            sb.AppendLine();
+        }
+
+        if (!string.IsNullOrWhiteSpace(notes))
+        {
+            sb.AppendLine("【我的笔记】（你之前记下的重点，跨回合有效）");
+            sb.AppendLine(notes.TrimEnd());
             sb.AppendLine();
         }
 

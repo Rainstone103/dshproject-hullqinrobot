@@ -98,6 +98,12 @@ public sealed class ApiEndpoint
 
     public int MaxTokens { get; set; } = 900;
 
+    /// <summary>
+    /// 模型的上下文窗口（token）。0 表示未知，按 32K 保守估。
+    /// 用来判断「上下文用到 80% 了，该压缩」。
+    /// </summary>
+    public int ContextWindow { get; set; }
+
     public int TimeoutSeconds { get; set; } = 120;
 
     /// <summary>请求体里额外塞的 JSON（原样合并），用于特殊厂商参数。</summary>
