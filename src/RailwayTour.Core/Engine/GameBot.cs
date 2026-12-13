@@ -757,6 +757,17 @@ public sealed class GameBot : IGameBot
         }
 
         var userPrompt = PromptBuilder.BuildUserPrompt(snap, _memory?.Turns ?? _history, _memory?.Notes, Options.DeckName, _myRoutes);
+
+        // 诊断：把「模型这次看到的规划」记一行。
+        // 排查「模型还在乱修路」时，第一件要确认的就是它到底有没有收到规划。
+        if (snap.MyTickets.Count > 0)
+        {
+            var plan = RoutePlanner.BuildPlan(snap);
+            var ids = string.Join(",", plan.Select(p => p.Route.Id));
+            await _log($"  [{Options.Nickname}] 📋 规划 {plan.Count} 段 [{(ids.Length == 0 ? "无" : ids)}]" +
+                       $" · 我修过 {_myRoutes.Count} 段 · 车票 {string.Join("/", snap.MyTickets.Select(t => t.ToString()))}");
+        }
+
         var reply = await _ai.ChatAsync(Options.Model, PromptBuilder.SystemPrompt, userPrompt, ct);
 
         if (!reply.Success)

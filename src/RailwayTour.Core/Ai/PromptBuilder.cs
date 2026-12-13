@@ -17,6 +17,35 @@ public static class PromptBuilder
 - 游戏在某位玩家车箱 ≤2 时进入最后一轮，之后每人再走一次结束。
 - 最长连续路线额外 +10 分（并列都加）。
 
+【路线规划技巧（高手必备，务必运用）】
+
+· 自己修好的路免费通行
+  你的铁路网是资产。寻路时走自己的路不花车卡，所以可以「借道」——
+  但要权衡下一条。
+
+· 最长铁路 +10 分，比省 1 站更值钱
+  这是最容易被忽略的取舍：如果你已经有一条长链，
+  新修的路**能接上去延长它**，远好过抄既有网络省一两张牌。
+  反过来说：为了接进既有线而绕 1 站，是亏的——
+  那 1 站既没省多少，也没让最长链变长。
+  判断标准：这条路能让最长链变长吗？能就优先。
+
+· 可以绕路
+  不必强行走直线。只要总车卡可接受，绕远但能把最长链串起来是划算的。
+
+· 可以规划多条独立线路
+  不同车票不必共用同一条主干。两张票各自走各自最省的线，
+  总成本常常比硬凑一条「共用走廊」更低。
+
+· 站点接入既有线
+  如果某张票的端点离你的网络只有一小段，先修那一小段接进来，
+  剩下全程免费——这是最省的打法。但注意上一条：
+  只在「接进来确实省下 3 站以上」时才这么做。
+
+· 先做容易的票
+  手上有几张票时，先完成「分数/所需车卡」比值最高的那张。
+  做完一张就锁定一份收益，剩下的再从容处理。
+
 【牌组模式（每次开局可能不同，务必按当前模式调整策略）】
 
 · 基础（Base）
@@ -55,7 +84,6 @@ public static class PromptBuilder
 只输出一个 JSON 对象，不要 Markdown、不要解释文字。字段：
 {
   "action": "TakeFaceUp" | "TakeBlind" | "DrawTickets" | "ClaimRoute" | "KeepTickets" | "Wait",
-  "color": "紫|白|蓝|黄|橙|黑|红|绿|火车头",   // 仅 TakeFaceUp 时需要
   "routeId": 12,                                // 仅 ClaimRoute 时需要，必须是可用路线里的 id
   "useColor": "蓝",                             // 修灰路时必须指定支付颜色
   "payPlan": {"蓝": 2, "火车头": 1},             // 修路时自己决定花哪几张（见下）
@@ -122,10 +150,28 @@ public static class PromptBuilder
         }
 
         var claimable = ComputeClaimable(snap);
+
+        // 现在付得起的路，按「是否在车票规划上」排序。
+        //
+        // 之前只按分数排，模型很容易挑到高分但和车票无关的路
+        // （用户截图：车票是洛杉矶→纽约，AI 去修洛杉矶→拉斯维加斯）。
+        // 现在规划内的排最前面并明确标记，模型优先看到它们。
+        var plannedIds = RailwayTour.Core.Ai.RoutePlanner.BuildPlan(snap)
+            .Select(p => p.Route.Id)
+            .ToHashSet();
+
+        claimable = claimable
+            .OrderByDescending(o => plannedIds.Contains(o.Route.Id))
+            .ThenByDescending(o => o.Route.Points)
+            .ToList();
+
         sb.AppendLine("【claimableRoutes（现在能修的路线）】");
         if (claimable.Count == 0) sb.AppendLine("(无)");
         foreach (var r in claimable)
-            sb.AppendLine($"- id={r.Route.Id} {r.Route} 需支付 {r.PayColor.ToChinese()}×{r.Need} 得分{r.Route.Points}");
+        {
+            var mark = plannedIds.Contains(r.Route.Id) ? "⭐在车票规划上 " : string.Empty;
+            sb.AppendLine($"- id={r.Route.Id} {mark}{r.Route} 需支付 {r.PayColor.ToChinese()}×{r.Need} 得分{r.Route.Points}");
+        }
         sb.AppendLine();
 
         // ---------- 车票路径规划 ----------

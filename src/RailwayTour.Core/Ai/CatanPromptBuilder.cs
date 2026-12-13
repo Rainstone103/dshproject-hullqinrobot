@@ -23,6 +23,11 @@ public static class CatanPromptBuilder
           所以没有自己的村庄时建不了城市。
         - 骰子出 7 会触发强盗：所有人手牌 > 7 要弃掉一半，然后移动强盗。
         - 分数来源：村庄 1 分、城市 2 分、分数卡 1 分、最长道路 +2、最大军队 +2。
+        - 最长道路：连续道路 ≥5 条才有资格，归最长的那位；并列谁都不拿。
+          **它是 +2 分，等于两个村庄**，比多铺一条无关的路值钱得多。
+          所以修路时优先「接在已有道路链的末端延长它」，
+          而不是在地图另一头单独开一段——那样最长链一点没变。
+          已经 4 条时，第 5 条就是 +2 分，优先级仅次于「马上能赢」。
         - **2 人局先到 15 分获胜**；3～4 人局先到 10 分获胜。
 
         策略建议：
@@ -48,6 +53,14 @@ public static class CatanPromptBuilder
         sb.AppendLine($"【是否我的回合】{(snap.IsMyTurn ? "是" : "否")}");
         sb.AppendLine($"【我是】玩家{snap.MySeat}{(snap.IsOwner ? "（房主）" : "")}");
         sb.AppendLine($"【当前分数】{snap.VictoryPoints} / {snap.WinPoints} 分（我的村庄{snap.MyVillages} 城市{snap.MyCities} 分数卡{snap.DevCards.Vp}）");
+
+        // 最长道路状态：+2 分，等于两个村庄，必须让模型看见进度
+        var roadLen = CatanLongestRoad.Length(snap);
+        var roadNeed = CatanLongestRoad.MissingForBonus(snap);
+        var roadState = roadNeed == 0
+            ? $"已拿到 +2 分（最长 {roadLen} 条）"
+            : $"最长 {roadLen} 条，还差 {roadNeed} 条拿 +2 分";
+        sb.AppendLine($"【最长道路】{roadState} · 我的道路 {snap.MyRoads} 条");
         sb.AppendLine($"【建造名额】村庄 {snap.MyVillages}/{CatanRules.MaxVillages} · " +
                       $"城市 {snap.MyCities}/{CatanRules.MaxCities} · 道路 {snap.MyRoads}/{CatanRules.MaxRoads}" +
                       (snap.VictoryPoints >= snap.WinPoints ? "  ← 已达到获胜分！" : ""));

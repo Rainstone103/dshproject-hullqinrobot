@@ -114,17 +114,26 @@ public static class CatanBrain
         }
 
         // 4) 修道路（每人上限 15 条）
+        //
+        // 「最长道路」+2 分：用户提醒过这个也要规划。
+        // 所以挑目标时不只看资源收益，还要看「这条路能不能延长最长链」。
         if (snap.CanBuildRoad && snap.CanPlaceMoreRoads
             && res.CanAfford(CatanResourceExtensions.CostOf(CatanOp.BuyRoad)))
         {
-            var idx = PickTarget(snap, recentFailures, preferEdge: true);
+            var idx = PickRoadTarget(snap, recentFailures);
             if (idx != null)
             {
+                var gain = CatanLongestRoad.GainFrom(snap, snap.PlaceTargets[idx.Value].X,
+                                                          snap.PlaceTargets[idx.Value].Y);
+                var need = CatanLongestRoad.MissingForBonus(snap);
+                var why = gain > 0
+                    ? (need > 0 ? $"修道路扩张，延长最长路（还差 {need} 条拿 +2 分）" : "修道路扩张，巩固最长路")
+                    : "修道路扩张";
                 return new CatanAction
                 {
                     Op = CatanOp.BuyRoad,
                     TargetIndex = idx,
-                    Reasoning = "本地算法：修道路扩张"
+                    Reasoning = "本地算法：" + why
                 };
             }
         }
@@ -261,6 +270,61 @@ public static class CatanBrain
         }
 
         return take.Sum() > 0 ? take : null;
+    }
+
+    /// <summary>
+    /// 挑一个修路目标，优先「能延长最长道路」的。
+    ///
+    /// 最长道路 +2 分，所以同样是修一条路，
+    /// 接在已有链上比单独开一段值钱得多。
+    /// 已有链越接近 5 条（拿奖门槛），这个优先级越高。
+    /// </summary>
+    private static int? PickRoadTarget(CatanSnapshot snap, IReadOnlyCollection<int>? skip)
+    {
+        var targets = snap.PlaceTargets;
+        if (targets.Count == 0) return null;
+
+        var cur = CatanLongestRoad.Length(snap);
+        var need = CatanLongestRoad.MissingForBonus(snap);
+
+        var scored = new List<(int Idx, double Score)>();
+
+        for (var i = 0; i < targets.Count; i++)
+        {
+            if (skip != null && skip.Contains(i)) continue;
+
+            var t = targets[i];
+            var gain = CatanLongestRoad.GainFrom(snap, t.X, t.Y);
+
+            var score = 0.0;
+
+            // 能延长最长链 → 大加分（越接近拿奖门槛越值钱）
+            if (gain > 0)
+                score += need > 0 ? 60 + (5 - need) * 5 : 40;
+
+            // 接在村庄/城市旁边（扩张价值）
+            score += EdgeBonus(snap, t) * 0.5;
+
+            scored.Add((i, score));
+        }
+
+        if (scored.Count == 0) return null;
+
+        return scored.OrderByDescending(s => s.Score).Select(s => (int?)s.Idx).FirstOrDefault();
+    }
+
+    /// <summary>目标点附近有没有我的村庄/城市（接上去就是扩张）。</summary>
+    private static int EdgeBonus(CatanSnapshot snap, CatanTarget t)
+    {
+        var n = 0;
+        foreach (var b in snap.Villages.Concat(snap.Cities))
+        {
+            if (!b.IsMine) continue;
+            var dx = b.X - t.X;
+            var dy = b.Y - t.Y;
+            if (dx * dx + dy * dy <= 34 * 34) n++;
+        }
+        return n;
     }
 
     private static int? PickTarget(

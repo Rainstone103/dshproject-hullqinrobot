@@ -26,13 +26,13 @@
 # 桌游 AI 对局台
 
 <p>
-  <img alt="version" src="https://img.shields.io/badge/version-1.3.7-blue">
+  <img alt="version" src="https://img.shields.io/badge/version-1.3.8-blue">
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey">
   <img alt=".NET" src="https://img.shields.io/badge/.NET-8.0-purple">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-green">
 </p>
 
-**当前版本：v1.3.7**
+**当前版本：v1.3.8**
 
 给 [hullqin 网页桌游](https://game.hullqin.cn) 加上「多个 AI 同桌对战」的 Windows 桌面客户端。
 
@@ -70,9 +70,9 @@
 
 ## 版本与发布
 
-当前版本 **v1.3.7**，版本号统一在 [`Directory.Build.props`](Directory.Build.props) 里维护，改一处即可。
+当前版本 **v1.3.8**，版本号统一在 [`Directory.Build.props`](Directory.Build.props) 里维护，改一处即可。
 
-发布节奏：**每积累 5 个版本发一次 Release**（例如 v1.3.7 → v1.4.1 时打包一次）。
+发布节奏：**每积累 5 个版本发一次 Release**（例如 v1.3.8 → v1.4.2 时打包一次）。
 中间的版本只提交代码，不单独发二进制，避免 Releases 页刷屏。
 
 打包命令：
