@@ -647,6 +647,15 @@ public static class RoutePlanner
     }
 
     /// <summary>我的铁路网覆盖了哪些城市。</summary>
+    /// <summary>
+    /// 我的铁路网覆盖了哪些城市（公开版）。
+    ///
+    /// 给 LocalBrain 用：判断一条路值不值得修时，
+    /// 至少要能接上自己的网，否则就是孤立的一段白费车卡。
+    /// </summary>
+    public static HashSet<string> CitiesOnMyNetwork(GameSnapshot snap)
+        => CitiesOnMyNetwork(snap, MyRoutes(snap));
+
     private static HashSet<string> CitiesOnMyNetwork(GameSnapshot snap, HashSet<int> mine)
     {
         var cities = new HashSet<string>(StringComparer.Ordinal);

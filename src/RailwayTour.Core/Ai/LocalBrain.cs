@@ -176,6 +176,14 @@ public static class LocalBrain
             if (route != null)
             {
                 var pay = PickPayColor(snap, route);
+
+                // 付不起就别返回这个动作。
+                // 以前不看支付可行性，PickPayColor 返回 null 也照样下发 ClaimRoute，
+                // 支付必然失败，然后同一回合反复重试同一条路（卡死）。
+                // 返回 null 让上层去抽卡攒资源。
+                if (pay == null)
+                    return null;
+
                 var why = plan.FirstOrDefault(p => p.Route.Id == route.Id);
                 var tag = why == null ? "" : $"，服务车票 {why.TicketText}";
                 return new GameAction
@@ -188,52 +196,79 @@ public static class LocalBrain
             }
         }
 
-        // 2) 没有车票计划 → 退回性价比（但至少要连着自己的网）
+        // 2) 没有车票计划 → 只在「有价值」的路里挑，绝不乱修。
+        //
+        // 以前这里直接按 分数*10+节数 排序取第一条，完全不看这条有没有用。
+        // 用户看到的乱象：绿色路网分成三段互不相连，
+        // 每段都推进不了任何一张票，等于白花车卡（「ai还是做了额外功」）。
+        //
+        // 现在只允许两类：
+        //   a. 能接上我已有的铁路网（有延伸价值）
+        //   b. 我还没有任何铁路时，选最便宜的一条起手
+        // 两者都不满足就返回 null，让上层去抽卡——宁可不修，也不乱修。
+        var myCities = RoutePlanner.CitiesOnMyNetwork(snap);
+
         var best = snap.Routes
             .Where(r => !occupied.Contains(r.Id))
             .Where(r => !blocked.Contains(r.Id))
             .Where(r => RoutePlanner.CanAfford(snap, r))
+            .Where(r => myCities.Count == 0 || myCities.Contains(r.CityA) || myCities.Contains(r.CityB))
             .OrderByDescending(r => r.Points * 10 + r.Length)
             .FirstOrDefault();
 
         if (best == null) return null;
 
         var pay2 = PickPayColor(snap, best);
+        if (pay2 == null) return null;   // 付不起，别下发
+
+        var why2 = myCities.Count == 0 ? "起手第一条" : "接上我的网";
         return new GameAction
         {
             Kind = ActionKind.ClaimRoute,
             RouteId = best.Id,
             UseColor = pay2,
-            Reasoning = $"本地算法：修 {best}（{best.Points} 分，暂无车票规划）"
+            Reasoning = $"本地算法：修 {best}（{best.Points} 分，{why2}，暂无车票规划）"
         };
     }
 
 
 
-    /// <summary>挑一种支付颜色：优先用数量刚好够的颜色，把火车头省下来。</summary>
+    /// <summary>
+    /// 挑一种支付颜色：优先用数量刚好够的颜色，把火车头省下来。
+    ///
+    /// 注意：凑不够就返回 null，让上层知道「这条现在付不起」。
+    /// 以前灰路在「单一颜色都不够」时会返回张数最多的那种，
+    /// 即使加上火车头也不够，支付必然失败——然后 AI 卡在同一回合反复重试。
+    /// </summary>
     private static TrainColor? PickPayColor(GameSnapshot snap, Route route)
     {
         var hand = snap.Hand.ToDictionary(h => h.Color, h => h.Count);
+        var loco = hand.TryGetValue(TrainColor.Locomotive, out var l) ? l : 0;
 
         if (route.Color != TrainColor.Unknown && route.Color != TrainColor.Locomotive)
-            return route.Color;
+        {
+            // 彩色路：该色 + 火车头必须够
+            var own = hand.TryGetValue(route.Color, out var n) ? n : 0;
+            return own + loco >= route.Length ? route.Color : null;
+        }
 
-        // 灰路：选「刚好够且不含火车头」的颜色，否则随便一种够的
-        var candidates = hand
+        // 灰路：优先「单色就够」的，挑张数最少的那种（省下富余的颜色）
+        var exact = hand
             .Where(kv => kv.Key != TrainColor.Locomotive && kv.Value >= route.Length)
             .OrderBy(kv => kv.Value)
             .Select(kv => (TrainColor?)kv.Key)
-            .ToList();
+            .FirstOrDefault();
 
-        if (candidates.Count > 0) return candidates[0];
+        if (exact != null) return exact;
 
+        // 其次「该色 + 火车头够」
         var withLoco = hand
-            .Where(kv => kv.Key != TrainColor.Locomotive)
+            .Where(kv => kv.Key != TrainColor.Locomotive && kv.Value + loco >= route.Length)
             .OrderByDescending(kv => kv.Value)
             .Select(kv => (TrainColor?)kv.Key)
             .FirstOrDefault();
 
-        return withLoco;
+        return withLoco;   // 都不够 → null
     }
 
     /// <summary>找手牌里最缺的颜色（明牌区有就优先拿）。</summary>
@@ -260,9 +295,28 @@ public static class LocalBrain
         // 火车头最值钱，明牌有就拿
         if (available.Contains(TrainColor.Locomotive)) return TrainColor.Locomotive;
 
-        // 候选路需要哪些颜色（含节数）
-        var needs = snap.Routes
-            .Where(r => !snap.OccupiedRouteIds.Contains(r.Id) && r.Color != TrainColor.Unknown && r.Color != TrainColor.Locomotive)
+        // 候选路需要哪些颜色（含节数）。
+        //
+        // 关键：优先用「车票规划上的路」来判断该拿什么颜色，
+        // 而不是地图上所有空路。
+        // 用全部空路会去凑一条根本不在计划里的路需要的颜色，
+        // 抽回来还是用不上（白耗回合）。
+        var planned = RoutePlanner.BuildPlan(snap)
+            .Where(p => !snap.OccupiedRouteIds.Contains(p.Route.Id))
+            .Select(p => p.Route)
+            .Where(r => r.Color != TrainColor.Unknown && r.Color != TrainColor.Locomotive)
+            .ToList();
+
+        // 计划为空才退回「所有空路」（比如还没抽票）
+        var pool = planned.Count > 0
+            ? planned
+            : snap.Routes
+                .Where(r => !snap.OccupiedRouteIds.Contains(r.Id) &&
+                            r.Color != TrainColor.Unknown &&
+                            r.Color != TrainColor.Locomotive)
+                .ToList();
+
+        var needs = pool
             .GroupBy(r => r.Color)
             .ToDictionary(g => g.Key, g => g.Select(r => r.Length).ToList());
 
@@ -412,20 +466,55 @@ public static class LocalBrain
             scored.Add((t, score, need, true));
         }
 
-        var keep = scored
-            .Where(x => x.Reachable)
-            .OrderByDescending(x => x.Score)
-            .ThenByDescending(x => x.Ticket.Points)
-            .Take(Math.Max(minKeep, Math.Min(3, scored.Count(x => x.Reachable))))
-            .Select(x => x.Ticket.Id)
-            .ToList();
+        var reachable = scored.Where(x => x.Reachable).ToList();
 
-        // 万一全都不通（极端局面），至少留分数最高的，别空手
-        if (keep.Count < minKeep)
+        // 保留数量：
+        //   开局（三选 2~3）—— 至少要 2 张，否则没有目标
+        //   追加（三选 1~3）—— 允许只留 1 张，不好就少拿
+        //
+        // 以前统一 Math.Max(minKeep, ...)，追加时也会被强行凑到 2 张，
+        // 于是硬塞一张「需要 20 节」的烂票进来，最后变成扣分。
+        List<int> keep;
+
+        if (reachable.Count == 0)
+        {
+            keep = new List<int>();
+        }
+        else if (isInitial)
+        {
+            // 开局：最多 3，至少 min(2, 可达数)
+            var n = Math.Min(3, reachable.Count);
+            keep = reachable
+                .OrderByDescending(x => x.Score)
+                .ThenByDescending(x => x.Ticket.Points)
+                .Take(Math.Max(Math.Min(2, reachable.Count), n))
+                .Select(x => x.Ticket.Id)
+                .ToList();
+        }
+        else
+        {
+            // 追加：只留「明显划算」的。评分低于阈值的直接放弃，
+            // 这样三选里可能只拿 1 张，甚至一张都不拿（但至少留 1 张避免白抽）。
+            var threshold = 1.5;   // 分数/节数 低于这个不值
+            var good = reachable
+                .Where(x => x.Score >= threshold)
+                .OrderByDescending(x => x.Score)
+                .ThenByDescending(x => x.Ticket.Points)
+                .Take(3)
+                .ToList();
+
+            if (good.Count == 0)
+                good = reachable.OrderByDescending(x => x.Score).Take(1).ToList();
+
+            keep = good.Select(x => x.Ticket.Id).ToList();
+        }
+
+        // 开局万一全都不通，至少留分数最高的两张，别空手
+        if (keep.Count == 0 && isInitial)
         {
             keep = offered
                 .OrderByDescending(t => t.Points)
-                .Take(minKeep)
+                .Take(2)
                 .Select(t => t.Id)
                 .ToList();
         }
