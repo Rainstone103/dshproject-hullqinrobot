@@ -153,6 +153,29 @@ public sealed class BotBrowser : IAsyncDisposable
           ['pointerdown','pointerup','mousedown','mouseup','click','dblclick',
            'contextmenu','wheel','touchstart','touchend','keydown','keyup','keypress']
             .forEach(function(t){ window.addEventListener(t, block, true); });
+
+          // ⚠ CDP 的 Input.dispatchMouseEvent 发出来的事件 isTrusted 也是 true，
+          // 跟真人输入完全无法区分。只靠 __railwayTourAllowInput 一个开关不够稳：
+          // 页面导航后守卫会重新注入，把开关重置成 false，
+          // 于是「AI 正在拖牌」这个状态就丢了，事件全被吞掉 ——
+          // 表现是牌一动不动、也不报错（现场 21 次「没拖上去」）。
+          //
+          // 这里额外暴露一个「临时摘掉守卫」的接口：
+          // 拖动前调用它把监听器全部移除，拖完再装回去。
+          window.__railwayTourUnhook = function(){
+            ['pointerdown','pointerup','mousedown','mouseup','click','dblclick',
+             'contextmenu','wheel','touchstart','touchend','keydown','keyup','keypress']
+              .forEach(function(t){ window.removeEventListener(t, block, true); });
+            document.body && (document.body.style.cursor = '');
+            return 'unhooked';
+          };
+          window.__railwayTourRehook = function(){
+            ['pointerdown','pointerup','mousedown','mouseup','click','dblclick',
+             'contextmenu','wheel','touchstart','touchend','keydown','keyup','keypress']
+              .forEach(function(t){ window.addEventListener(t, block, true); });
+            document.body && (document.body.style.cursor = 'not-allowed');
+            return 'rehooked';
+          };
           // 光标也提示不可操作
           document.addEventListener('DOMContentLoaded', function(){
             document.body.style.cursor = 'not-allowed';
@@ -351,6 +374,18 @@ public sealed class BotBrowser : IAsyncDisposable
                 // 放开只读守卫（否则下面的可信事件会被拦掉），拖完再关上。
                 await SetAllowInputAsync(true, ct);
 
+                // 更彻底：直接把守卫的监听器摘掉。
+                //
+                // 开关那一路不可靠 —— 页面导航后守卫重新注入会把开关重置成 false，
+                // 于是「AI 正在拖牌」的状态就丢了，事件被 stopPropagation 吞掉，
+                // 牌一动不动也不报错（现场 21 次「没拖上去」）。
+                try
+                {
+                    await View.CoreWebView2.ExecuteScriptAsync(
+                        "window.__railwayTourUnhook ? window.__railwayTourUnhook() : 'no-hook'");
+                }
+                catch { }
+
                 // 锁住滚动位置。
                 //
                 // 拉密页面在「点清空按钮」「重渲染」时会自己滚动（实测跳 181px），
@@ -406,6 +441,23 @@ public sealed class BotBrowser : IAsyncDisposable
 
                 await Task.Delay(140, ct);
 
+                // ⚠ 松开前再补一次「精确落在终点」的移动。
+                //
+                // 分步移动的坐标是浮点插值算出来的，最后一步可能差一点点；
+                // 页面是按「鼠标当前所在格」决定落点的，差一点就会落到隔壁格
+                // 或者半格位置 —— 实测落点出现过 124.976,11.620 这种值，
+                // 牌停在半格上，整组非法，之后每次确认都被拒。
+                // 这里补一次整数坐标的移动，确保松开时鼠标精确在终点。
+                await View.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", JsonSerializer.Serialize(new
+                {
+                    type = "mouseMoved",
+                    x = dx,
+                    y = dy,
+                    button = "left",
+                    buttons = 1
+                }));
+                await Task.Delay(120, ct);
+
                 // 终点松开
                 await View.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", JsonSerializer.Serialize(new
                 {
@@ -422,6 +474,14 @@ public sealed class BotBrowser : IAsyncDisposable
                 {
                     await View.CoreWebView2.ExecuteScriptAsync(
                         $"if(Math.abs((window.scrollY||0) - {lockedScrollY.ToString(System.Globalization.CultureInfo.InvariantCulture)}) > 1) window.scrollTo(0, {lockedScrollY.ToString(System.Globalization.CultureInfo.InvariantCulture)});");
+                }
+                catch { }
+
+                // 把只读守卫装回去（玩家不能操作 AI 窗口）
+                try
+                {
+                    await View.CoreWebView2.ExecuteScriptAsync(
+                        "window.__railwayTourRehook ? window.__railwayTourRehook() : 'no-hook'");
                 }
                 catch { }
 

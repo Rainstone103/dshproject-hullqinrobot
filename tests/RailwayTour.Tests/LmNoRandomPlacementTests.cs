@@ -21,13 +21,13 @@ public class LmNoRandomPlacementTests
     [Fact]
     public void AttachToRunAtLeftEdge_HasNoRoomOnLeft()
     {
-        // 组从 x=10 开始（棋盘最左），接组头没地方放
+        // 组从 x=0 开始（棋盘最左），接组头没地方放
         var snap = new LmSnapshot { RoomId = "lm", HasBrokenIce = true };
-        snap.Board.Add(Group(0, 10, 10,
+        snap.Board.Add(Group(0, 0, 0,
             Tile(9, LmColor.Red), Tile(10, LmColor.Red), Tile(11, LmColor.Red)));
         snap.Hand.Add(Tile(8, LmColor.Red));
 
-        // 8红 接不到 9红 前面（x=0 不存在）
+        // 8红 接不到 9红 前面（x=-10 不存在）
         var attach = LmRules.FindAttachOptions(snap);
 
         Assert.DoesNotContain(attach, x =>
@@ -37,15 +37,15 @@ public class LmNoRandomPlacementTests
     [Fact]
     public void AttachToRunAtRightEdge_HasNoRoomOnRight()
     {
-        // 组到 x=120 结束（棋盘最右），接组尾没地方放
+        // 组到 x=130 结束（棋盘最右），接组尾没地方放
         var snap = new LmSnapshot { RoomId = "lm", HasBrokenIce = true };
-        snap.Board.Add(Group(0, 10, 100,
+        snap.Board.Add(Group(0, 0, 110,
             Tile(9, LmColor.Red), Tile(10, LmColor.Red), Tile(11, LmColor.Red)));
         snap.Hand.Add(Tile(12, LmColor.Red));
 
         var attach = LmRules.FindAttachOptions(snap);
 
-        // x=100,110,120 → 接 12 要到 x=130，超出棋盘
+        // x=110,120,130 → 接 12 要到 x=140，超出棋盘
         Assert.DoesNotContain(attach, x =>
             x.Tile.Num == 12 && x.AtEnd == true);
     }
@@ -55,7 +55,7 @@ public class LmNoRandomPlacementTests
     {
         // 对照组：中间位置应该能正常接
         var snap = new LmSnapshot { RoomId = "lm", HasBrokenIce = true };
-        snap.Board.Add(Group(0, 10, 40,
+        snap.Board.Add(Group(0, 0, 40,
             Tile(9, LmColor.Red), Tile(10, LmColor.Red), Tile(11, LmColor.Red)));
         snap.Hand.Add(Tile(8, LmColor.Red));
         snap.Hand.Add(Tile(12, LmColor.Red));

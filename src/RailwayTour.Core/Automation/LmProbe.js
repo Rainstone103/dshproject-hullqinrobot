@@ -58,6 +58,7 @@
   var svg = document.querySelector('svg[viewBox]');
   var handTiles = [];
   var boardGroups = [];   // 桌面上的牌组（每组若干牌）
+  var strayTiles = [];    // 掉在棋盘区与手牌区之间空隙里的牌
 
   if (svg) {
     var gs = [].slice.call(svg.querySelectorAll('g'));
@@ -117,9 +118,28 @@
         return a.x - b.x;
       });
 
-    // 桌面牌组：y < 135
-    // 同一 y 上连续相邻（x 间隔 ≈ 10）的牌归为一组
-    var deskTiles = all.filter(function (t) { return t.y < 135; })
+    // 桌面牌组：y <= 130
+    //
+    // ⚠ 棋盘区只到 y=130（网格 path 是 m0,0h130v130h-130z），
+    // 手牌区从 y=140 开始。131~139 是**两边都不属于的空隙**。
+    //
+    // 拖拽失败时牌会掉进这个空隙（实测 y=132.6）。
+    // 原来按「y<135 就算棋盘」，这种牌会被当成棋盘牌 ——
+    // 棋盘上于是多出一张孤零零的牌，整盘非法，
+    // 之后每次「确认摆放」都被拒，而「清空本回合操作」又清不掉它。
+    // 现场就是这样卡死的：棋盘上只有一张 13 在 y=132.6。
+    strayTiles = all.filter(function (t) {
+      // 掉在棋盘区与手牌区之间的空隙里
+      if (t.y > 130 && t.y < 140) return true;
+      // 落在棋盘内、但没对准格子（拖动失败停在半格）
+      if (t.y <= 130) {
+        var onX = Math.abs(t.x - Math.round(t.x / 10) * 10) < 1.5;
+        var onY = Math.abs(t.y - Math.round(t.y / 10) * 10) < 1.5;
+        return !onX || !onY;
+      }
+      return false;
+    });
+    var deskTiles = all.filter(function (t) { return t.y <= 130; })
       .sort(function (a, b) {
         if (Math.abs(a.y - b.y) > 3) return a.y - b.y;
         return a.x - b.x;
@@ -206,28 +226,55 @@
   // （实地确认：两个玩家的头像旁都有 ⏰️，它只是个计时器图标，
   //  不是「当前行动者」标记）。所以不能只看「我有没有 ⏰️」。
   //
-  // 可靠信号只有两个：
-  //   1. 「摸一张牌」按钮存在且未 disabled —— 只有轮到自己才可点
-  //   2. 「确认摆放」按钮同样
-  // 之前的实现靠 ⏰️ 判断，导致两个窗口同时认为「轮到我」，
-  // 互相抢着出牌。
+  // 可靠信号是「回合内操作按钮」是否可点，但要分清两种状态：
+  //
+  //   还没出牌 → 「摸一张牌」可点、「确认摆放」不可点
+  //   已经出牌 → 「摸一张牌」不可点、「确认摆放」可点  ← 这一种最容易漏
+  //
+  // ⚠ 原来只看「摸一张牌」可不可点，于是「已出牌、等确认」的窗口
+  // 被判成「不是我的回合」，Bot 就一直等 —— 对面也在等，整局死锁。
+  // 现场：两个窗口 myTurn 都是 false，回合停在第 2 回合不动，
+  // 而 ai 窗口的「确认摆放」明明是可点的。
+  //
+  // 所以只要「摸一张牌」或「确认摆放」有一个可点，就说明轮到我。
   var myTurn = false;
+  var needsConfirm = false;
 
   if (phase === 'Solo') {
     myTurn = true;      // 单人模式永远是我
   } else if (phase === 'Playing') {
-    var drawBtn = null;
     var bs2 = [].slice.call(document.querySelectorAll('button'));
-    for (var bi = 0; bi < bs2.length; bi++) {
-      if (norm(bs2[bi].innerText) === '摸一张牌') { drawBtn = bs2[bi]; break; }
+
+    function findBtn(name) {
+      for (var bi = 0; bi < bs2.length; bi++) {
+        if (norm(bs2[bi].innerText) === name) return bs2[bi];
+      }
+      return null;
     }
 
-    if (drawBtn) {
-      var disabled = drawBtn.disabled === true
-        || drawBtn.getAttribute('aria-disabled') === 'true'
-        || drawBtn.classList.contains('cursor-not-allowed');
-      myTurn = !disabled;
+    function isBlocked(b) {
+      if (!b) return true;
+      if (b.disabled === true) return true;
+      if (b.getAttribute('aria-disabled') === 'true') return true;
+      return b.classList.contains('cursor-not-allowed')
+        || b.classList.contains('pointer-events-none');
     }
+
+    var drawBtn = findBtn('摸一张牌');
+    var confirmBtn = findBtn('确认摆放');
+    var resetBtn = findBtn('清空本回合操作');
+
+    // 任一「回合内操作」可点 → 轮到我
+    myTurn = !isBlocked(drawBtn) || !isBlocked(confirmBtn) || !isBlocked(resetBtn);
+
+    // 全都不存在（页面还没渲染完）时，保守当作不是我的回合
+    if (!drawBtn && !confirmBtn && !resetBtn) myTurn = false;
+
+    // 已经摆好牌、等确认？
+    //
+    // 这个状态必须单独告诉 Bot：此时该点「确认摆放」，
+    // 而不是重新算一遍方案再摆（那会把已经摆好的牌全清掉重来）。
+    needsConfirm = !isBlocked(confirmBtn);
   }
 
   // ---------- 按钮 ----------
@@ -282,10 +329,12 @@
     mySeat: mySeat,
     isOwner: seats.some(function (x) { return x.isMe && x.isOwner; }),
     myTurn: myTurn,
+    needsConfirm: needsConfirm,
     drawn: drawn,
     turn: turn,
     hasBrokenIce: hasBrokenIce,
     deckEmpty: deckEmpty,
+    strayCount: strayTiles.length,
     deckMode: deckMode,
     hand: handTiles.map(function (t) {
       return { num: t.num, label: t.label, color: t.color, wild: t.wild, wildKind: t.wildKind, x: t.x, y: t.y };

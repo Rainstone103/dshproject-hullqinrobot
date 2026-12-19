@@ -76,6 +76,9 @@ public sealed class LmBot : IGameBot
     private bool _startBlockedLogged;
 
     /// <summary>等座位坐满的轮数。</summary>
+    private int _probeFailStreak;
+    private string? _lastProbeError;
+
     private int _seatWaitRounds;
 
     /// <summary>「按实际人数开局」的日志只打一次。</summary>
@@ -156,9 +159,17 @@ public sealed class LmBot : IGameBot
         var snap = await ProbeAsync(ct);
         if (snap == null)
         {
+            // 探针一直返回 null 就是「Bot 活着但什么都不做」——
+            // 日志里只有心跳，看不出任何原因。
+            // 这种情况必须说一句，否则根本没法查。
+            if (++_probeFailStreak % 20 == 1)
+                await _log($"[{_options.Nickname}] 读不到牌局状态（连续 {_probeFailStreak} 次），"
+                         + $"当前页面 {_lastProbeError ?? "无响应"}");
+
             await Task.Delay(_options.PollIntervalMs, ct);
             return false;
         }
+        _probeFailStreak = 0;
 
         _lastSnapshot = snap;
 
@@ -456,13 +467,61 @@ public sealed class LmBot : IGameBot
             return false;
         }
 
+        // 已经摆好牌、正等着确认 → 直接确认，别重算。
+        //
+        // 重算会把已经摆好的牌清掉重来，等于白干；
+        // 而且如果页面已经在等确认，重算还会让状态更乱。
+        if (snap.NeedsConfirm)
+        {
+            await _log($"[{_options.Nickname}] 牌已摆好，点确认");
+            var pendingRaw = await _exec(LmScripts.ConfirmPlacement(), ct);
+            await Task.Delay(900, ct);
+
+            var pendingToast = await _exec(LmScripts.ReadToast(), ct);
+            var pendingText = ResultText(pendingToast);
+            if (pendingText.Length > 0 && pendingText.Contains("失败"))
+                await _log($"[{_options.Nickname}] ⚠ 页面拒绝这手牌：{pendingText}");
+            else
+                await _log($"[{_options.Nickname}] 出牌成功");
+
+            _lastActionKey = key;
+            await Task.Delay(_options.ActionDelayMs, ct);
+            return true;
+        }
+
+        // 掉在棋盘区与手牌区之间空隙里的牌，必须先救回来。
+        //
+        // 这种牌（y 在 131~139）不属于任何合法格子，但会让整盘变成非法状态：
+        // 之后每一手「确认摆放」都被页面拒绝，而「清空本回合操作」也清不掉它。
+        // 现场就是这样彻底卡死的 —— 棋盘上只有一张 13 在 y=132.6，
+        // 两个 Bot 都不动了。
+        if (snap.StrayCount > 0)
+        {
+            await _log($"[{_options.Nickname}] 有 {snap.StrayCount} 张牌掉在棋盘外，拖回手牌");
+            await RescueStrayTilesAsync(ct);
+            _lastActionKey = key;
+            return true;
+        }
+
         // 动手之前先看桌面干不干净。
         //
         // 桌上只要有一组散牌（上一手失败留下的），整盘就是非法状态，
         // 无论这一手摆得多对，「确认摆放」都会被页面拒绝。
         // 不先清掉就会一直重试、一直被拒 —— 现场就是这样空转十几手。
+        //
+        // ⚠ 这里必须也能识别「叠在合法组里」的失败牌。
+        //
+        // 拖动失败时牌会落在半格位置（实测 2@22.378,11.620，紧贴 8@20,10）。
+        // 探针按「x 间距 ≤11」分组，会把它并进旁边那个合法组，
+        // 于是整组变成 `7 8 2 9 10 🌝` —— 非法。
+        // 只按「整组是否合法」判断的话，这种组会被当成正常组放过，
+        // 然后每次确认都被拒（现场 8 次拒绝就是这么来的）。
+        //
+        // 所以额外查一条：牌必须落在**整格**上。半格位置一定是拖动失败留下的。
         var dirtyGroups = snap.Board
-            .Where(g => g.Tiles.Count > 0 && !LmRules.IsValidGroup(g.Tiles, out _))
+            .Where(g => g.Tiles.Count > 0)
+            .Where(g => !LmRules.IsValidGroup(g.Tiles, out _)
+                     || g.Tiles.Any(t => IsOffGrid(t)))
             .ToList();
 
         if (dirtyGroups.Count > 0)
@@ -998,6 +1057,73 @@ public sealed class LmBot : IGameBot
     }
 
     /// <summary>
+    /// 这张牌是不是没落在整格上。
+    ///
+    /// 正常摆牌一定落在 10 的整数倍（格子间距 10）。
+    /// 拖动失败时牌会停在半格位置 —— 实测 `2@22.378,11.620`，
+    /// 紧贴着旁边的 `8@20,10`，探针按「x 间距 ≤11」把它并进了那个合法组，
+    /// 整组变成 `7 8 2 9 10 🌝`，非法。
+    ///
+    /// 这种牌留在棋盘上，之后每一手「确认摆放」都会被页面拒绝。
+    /// 只能靠「不在整格上」这条把它揪出来清掉。
+    /// </summary>
+    private static bool IsOffGrid(LmTile t)
+    {
+        static bool OnGrid(double v) => Math.Abs(v - Math.Round(v / 10) * 10) < 1.5;
+
+        // 坐标全是 0 表示没读到坐标（单元测试），不算散牌
+        if (t.X == 0 && t.Y == 0) return false;
+
+        return !OnGrid(t.X) || !OnGrid(t.Y);
+    }
+
+    /// <summary>
+    /// 把掉在棋盘外空隙里的牌拖回手牌。
+    ///
+    /// 这些牌（y 在 131~139）会让整盘变成非法状态，
+    /// 「清空本回合操作」清不掉，只能手动拖回手牌区。
+    /// </summary>
+    private async Task RescueStrayTilesAsync(CancellationToken ct)
+    {
+        var raw = await _exec(LmScripts.RescueStrayTiles(), ct);
+        if (!IsOk(raw))
+        {
+            await _log($"[{_options.Nickname}] 找散牌失败：{ResultText(raw)}");
+            return;
+        }
+
+        var json = ExtractJson(raw);
+        if (json == null) return;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("tiles", out var tiles)) return;
+
+            var dx = doc.RootElement.GetProperty("dx").GetDouble();
+            var dy = doc.RootElement.GetProperty("dy").GetDouble();
+
+            foreach (var t in tiles.EnumerateArray())
+            {
+                if (ct.IsCancellationRequested) return;
+                var sx = t.GetProperty("sx").GetDouble();
+                var sy = t.GetProperty("sy").GetDouble();
+
+                if (_dragAt != null)
+                    await _dragAt(sx, sy, dx, dy, ct);
+
+                await Task.Delay(400, ct);
+            }
+
+            await _exec(LmScripts.SortHand(), ct);
+        }
+        catch (Exception ex)
+        {
+            await _log($"[{_options.Nickname}] 救散牌出错：{ex.GetBaseException().Message}");
+        }
+    }
+
+    /// <summary>
     /// 算这一组该放到棋盘的哪一行、从第几列开始。
     ///
     /// 返回 null 表示「这一组接不上，跳过它」。
@@ -1011,6 +1137,15 @@ public sealed class LmBot : IGameBot
             return (LmRules.NextBoardRow(snap, newRowIndex), LmRules.FirstFreeCol(snap));
 
         var y = (int)(Math.Round(pg.AttachTo.Y / 10) * 10);
+
+        // ⚠ y 必须落在棋盘区内（0..130）。
+        //
+        // 现场出过一张牌被拖到 y=132.6 —— 在棋盘下边界之外、手牌区之上。
+        // 探针按「y<135 算棋盘」把它当成棋盘牌，于是棋盘上多出一张
+        // 孤零零的 13，整盘非法，之后每次「确认摆放」都被拒。
+        // 而「清空本回合操作」也清不掉它（它不在任何合法位置上）。
+        y = Math.Clamp(y, LmRules.AllBoardRows().First(), LmRules.AllBoardRows().Last());
+
         var xs = pg.AttachTo.Tiles.Select(t => t.X).ToList();
         if (xs.Count == 0) return null;
 
@@ -1047,7 +1182,7 @@ public sealed class LmBot : IGameBot
                 return null;
             }
 
-            return (y, Math.Clamp(col, LmRules.MinBoardCol, 120));
+            return (y, Math.Clamp(col, LmRules.MinBoardCol, LmRules.MaxBoardCol));
         }
         // 接头部：往左让出本组张数
         var col2 = (int)(Math.Round(xs.Min() / 10) * 10) - pg.Tiles.Count * 10;
@@ -1086,11 +1221,11 @@ public sealed class LmBot : IGameBot
     /// <summary>
     /// 新牌组起始列。
     ///
-    /// 不用 0：牌宽 10，落在 x=0 时牌中心在 x=5，正好压着棋盘左边界，
-    /// 页面会判定落点无效（实测就是卡在这里）。
-    /// 留一格边距，从 x=10 开始最稳。
+    /// ⚠ 是 0，不是 10。棋盘网格的 path 是 `m0,0h130v130h-130z`，
+    /// 第 0 列就是正常可用的格子（见 LmRules.AllBoardRows 的说明）。
+    /// 之前误以为「落在 0 会压边界」，白白浪费了最左边一列。
     /// </summary>
-    private const int FirstFreeCol = 10;
+    private const int FirstFreeCol = 0;
 
     /// <summary>重组桌面：把场上某张牌拖到空地，准备跟手牌拼成新组。</summary>
     private async Task<bool> StealTileAsync(
@@ -1132,15 +1267,29 @@ public sealed class LmBot : IGameBot
         try
         {
             var raw = await _exec(LmProbe.ProbeScript, ct);
-            if (string.IsNullOrWhiteSpace(raw)) return null;
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                _lastProbeError = "探针返回空";
+                return null;
+            }
 
             var json = ExtractJson(raw);
-            if (json == null) return null;
+            if (json == null)
+            {
+                _lastProbeError = "解析不出 JSON: " + Trim(raw, 160);
+                return null;
+            }
 
             var dto = JsonSerializer.Deserialize<LmProbeDto>(json, JsonOpts);
-            return dto?.ToSnapshot();
+            var snap = dto?.ToSnapshot();
+            if (snap == null) _lastProbeError = "DTO 为空: " + Trim(json, 160);
+            return snap;
         }
-        catch { return null; }
+        catch (Exception ex)
+        {
+            _lastProbeError = "探针异常: " + ex.GetBaseException().Message;
+            return null;
+        }
     }
 
     private static string? ExtractJson(string raw)
@@ -1252,10 +1401,12 @@ internal sealed class LmProbeDto
     public int MySeat { get; set; }
     public bool IsOwner { get; set; }
     public bool MyTurn { get; set; }
+    public bool NeedsConfirm { get; set; }
     public int Drawn { get; set; }
     public int Turn { get; set; }
     public bool HasBrokenIce { get; set; }
     public bool DeckEmpty { get; set; }
+    public int StrayCount { get; set; }
     public string DeckMode { get; set; } = string.Empty;
     public List<LmTileDto> Hand { get; set; } = new();
     public List<LmBoardGroupDto> Board { get; set; } = new();
@@ -1273,10 +1424,12 @@ internal sealed class LmProbeDto
         MySeat = MySeat,
         IsOwner = IsOwner,
         MyTurn = MyTurn,
+        NeedsConfirm = NeedsConfirm,
         Drawn = Drawn,
         Turn = Turn,
         HasBrokenIce = HasBrokenIce,
         DeckEmpty = DeckEmpty,
+        StrayCount = StrayCount,
         DeckMode = DeckMode,
         Hand = Hand.Select(h => h.ToTile()).ToList(),
         Board = Board.Select(b => new LmBoardGroup

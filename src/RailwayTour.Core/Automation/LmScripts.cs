@@ -99,11 +99,30 @@ public static class LmScripts
 
     /// <summary>点「加入」坐到空位。</summary>
     public static string JoinSeat() => Wrap("""
-        var cands = [].slice.call(document.querySelectorAll('button,div,span')).filter(function(e){
-          return txt(e) === '加入' && e.offsetParent !== null;
-        });
-        if(cands.length === 0) return done(false, '没有「加入」按钮');
-        realClick(cands[0]);
+        // 「加入」按钮在座位元素里，而且它的 innerText 是「加入\n1」
+        // （按钮文字 + 座位号），不是纯「加入」。
+        // 原来按 txt(e)==='加入' 精确匹配，永远匹配不到 → 一直不坐下。
+        // 现场表现：两个 Bot 都停在「加入 1 / 加入 2」，只有心跳，一动不动。
+        var picked = null;
+
+        // 优先：直接在座位元素里找按钮
+        for(var i = 0; i < 8 && !picked; i++){
+          var el = document.getElementById('userseat' + i);
+          if(!el || el.offsetParent === null) continue;
+          var b = el.querySelector('button');
+          if(!b) continue;
+          if(/加入/.test(b.innerText || '')) picked = b;
+        }
+
+        // 退路：全局找文字里带「加入」的按钮
+        if(!picked){
+          picked = [].slice.call(document.querySelectorAll('button')).filter(function(e){
+            return /^\s*加入/.test(e.innerText || '') && e.offsetParent !== null;
+          })[0] || null;
+        }
+
+        if(!picked) return done(false, '没有「加入」按钮');
+        realClick(picked);
         return done(true, '已坐下');
         """);
 
@@ -401,7 +420,13 @@ public static class LmScripts
         var a = absTops();
         var span = a.handBottom - a.boardTop;
         var svgH = svg.getBoundingClientRect().height;
-        var slotAbsY = a.boardTop + (slotY + 5) / 184 * svgH;
+
+        // ⚠ viewBox 是 "-2,-2,134,184"，坐标原点在 -2 而不是 0。
+        // 换算成「在 SVG 里占多少比例」时必须把 -2 补回来：
+        //   (slotY - viewBoxY) / viewBoxH = (slotY + 2) / 184
+        // 牌中心再 +5。原来写成 (slotY + 5) / 184，漏了这 2，
+        // 算出的滚动位置偏高，落点跟着偏 —— 实测 y 偏了 22px（约 2 格）。
+        var slotAbsY = a.boardTop + (slotY + 5 + 2) / 184 * svgH;
 
         var target;
         if(span <= vh - 8){
@@ -610,6 +635,65 @@ public static class LmScripts
         if(!b) return done(false, '没有「整理手牌」按钮');
         realClick(b);
         return done(true, '已整理手牌');
+        """);
+
+    /// <summary>
+    /// 把「不在整格上」的牌拖回手牌。
+    ///
+    /// 两种来源，都要救：
+    ///   1. 掉在棋盘区与手牌区之间空隙里的牌（y 在 131~139，实测 132.6）
+    ///   2. 落在棋盘内、但没对准格子的牌（实测 13@19.12,12.32）
+    ///
+    /// 这种牌会让整盘变成非法状态，之后每一手「确认摆放」都被页面拒绝，
+    /// 而「清空本回合操作」也清不掉它（它不属于本回合的操作）。
+    /// 现场就是这样彻底卡死的：棋盘上只有一张牌，两个 Bot 都不动了。
+    ///
+    /// 修法：直接把它拖到手牌区，页面会收回手牌。
+    /// </summary>
+    public static string RescueStrayTiles() => Wrap("""
+        var svg = document.querySelector('svg[viewBox]');
+        if(!svg) return done(false, '找不到棋盘 SVG');
+
+        var sr = svg.getBoundingClientRect();
+        function toScreen(vx, vy){
+          return { x: sr.left + (vx + 2) / 134 * sr.width,
+                   y: sr.top  + (vy + 2) / 184 * sr.height };
+        }
+
+        // 在整格上？格子间距 10，容差 1.5px
+        function onGrid(v){ return Math.abs(v - Math.round(v / 10) * 10) < 1.5; }
+
+        var strays = [];
+        [].slice.call(svg.querySelectorAll('g')).forEach(function(g){
+          var m = (g.getAttribute('transform')||'').match(/translate\(\s*([-\d.]+)[,\s]+([-\d.]+)\s*\)/);
+          if(!m || !g.querySelector('text')) return;
+          var x = parseFloat(m[1]), y = parseFloat(m[2]);
+
+          // 手牌区不管
+          if(y >= 135) return;
+
+          var bad = false;
+          if(y > 130) bad = true;              // 掉进空隙
+          else if(!onGrid(x) || !onGrid(y)) bad = true;   // 落在半格
+
+          if(!bad) return;
+
+          var bb = g.getBoundingClientRect();
+          if(bb.width <= 0) return;
+          strays.push({ sx: bb.left + bb.width/2, sy: bb.top + bb.height/2,
+                        label: (g.textContent||'').trim() });
+        });
+
+        if(strays.length === 0) return done(true, '没有散牌');
+
+        // 手牌区底部：y=150 那一行
+        var target = toScreen(5, 152);
+        return JSON.stringify({
+          ok: true,
+          msg: '发现 ' + strays.length + ' 张散牌: ' + strays.map(function(s){return s.label;}).join(' '),
+          tiles: strays.map(function(s){ return { sx: s.sx, sy: s.sy }; }),
+          dx: target.x, dy: target.y
+        });
         """);
 
     /// <summary>

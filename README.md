@@ -26,13 +26,13 @@
 # 桌游 AI 对局台
 
 <p>
-  <img alt="version" src="https://img.shields.io/badge/version-1.5.2-blue">
+  <img alt="version" src="https://img.shields.io/badge/version-1.5.3-blue">
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey">
   <img alt=".NET" src="https://img.shields.io/badge/.NET-8.0-purple">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-green">
 </p>
 
-**当前版本：v1.5.2**
+**当前版本：v1.5.3**
 
 ## 下载安装
 

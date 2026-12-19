@@ -139,6 +139,24 @@ public sealed class LmSnapshot
     /// </summary>
     public bool DeckEmpty { get; set; }
 
+    /// <summary>
+    /// 掉在棋盘区与手牌区之间空隙里的牌数（y 在 131~139）。
+    ///
+    /// 拖拽失败时牌会掉进这个空隙。这种牌不属于任何合法格子，
+    /// 却会让整盘变成非法状态，「清空本回合操作」也清不掉，
+    /// 于是之后每一手「确认摆放」都被拒。
+    /// 检测到就必须想办法把牌拖回手牌。
+    /// </summary>
+    public int StrayCount { get; set; }
+
+    /// <summary>
+    /// 已经摆好牌、正等着点「确认摆放」。
+    ///
+    /// 这个状态必须单独判断：此时该直接确认，
+    /// 而不是重新算一遍方案再摆一遍（那会把已经摆好的牌全清掉重来）。
+    /// </summary>
+    public bool NeedsConfirm { get; set; }
+
     /// <summary>版本（经典版 / 豪华版）。</summary>
     public string DeckMode { get; set; } = string.Empty;
 

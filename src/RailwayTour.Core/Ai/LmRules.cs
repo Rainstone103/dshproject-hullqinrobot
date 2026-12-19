@@ -856,27 +856,31 @@ public static class LmRules
     /// <summary>
     /// 棋盘上所有可用的行（viewBox 的 y）。
     ///
-    /// 给「落点被占用就换行重试」用：与其精确预测哪一行空着
-    /// （棋盘占用会随手牌拖动、页面重排而变，预测经常过期），
-    /// 不如失败后按顺序换一行再试。
+    /// ⚠ 从 0 开始，不是从 10。
     ///
-    /// 牌是 9×9 正方形，格子间距 10，所以行距就是 10。
-    /// 棋盘高度 130，可用行 10..120。
+    /// 棋盘网格的 path 是 `m0,0h130v130h-130z`，即 (0,0) 到 (130,130)，
+    /// 每 10 一格：列 0,10,…,130，行 0,10,…,130。
+    /// 第 0 行和第 0 列都是**正常可用**的格子。
+    ///
+    /// 之前误以为「落在 0 会压边界、页面判无效」，于是从 10 开始排，
+    /// 白白浪费了最上面一行和最左边一列 —— 用户的原话是
+    /// 「不用0行0列！！！！！为什么为什么」。
     /// </summary>
     public static IEnumerable<int> AllBoardRows()
     {
-        for (var y = 10; y <= 120; y += 10)
+        for (var y = 0; y <= 130; y += 10)
             yield return y;
     }
 
     /// <summary>
     /// 棋盘最左可用列。
     ///
-    /// 不用 0：牌是 9×9、格子间距 10，落在 x=0 时牌中心在 5，
-    /// 正好压着棋盘左边界，页面判定落点无效。
-    /// 留一格边距，从 x=10 开始。
+    /// ⚠ 是 0，不是 10。棋盘网格从 x=0 开始（见 AllBoardRows 的说明）。
     /// </summary>
-    public const int MinBoardCol = 10;
+    public const int MinBoardCol = 0;
+
+    /// <summary>棋盘最右可用列（网格到 x=130 为止）。</summary>
+    public const int MaxBoardCol = 130;
 
     /// <summary>
     /// 找一个真正空着的起点（行 + 列），并**与已有牌组留出一格空隙**。
@@ -911,7 +915,7 @@ public static class LmRules
 
         foreach (var y in AllBoardRows())
         {
-            for (var x = MinBoardCol; x + (count - 1) * 10 <= 120; x += 10)
+            for (var x = MinBoardCol; x + (count - 1) * 10 <= MaxBoardCol; x += 10)
             {
                 // 本组要占的格子
                 var free = true;
@@ -964,17 +968,17 @@ public static class LmRules
         }
 
         var found = 0;
-        for (var y = 10; y <= 120; y += 10)
+        foreach (var y in AllBoardRows())
         {
             if (usedRows.Contains(y)) continue;
             if (found == rowIndex) return y;
             found++;
         }
         // 行用完了 → 退回一个没用过的行，至少别越界
-        for (var y = 10; y <= 120; y += 10)
+        foreach (var y in AllBoardRows())
             if (!usedRows.Contains(y)) return y;
 
-        return 10;
+        return AllBoardRows().First();
     }
 
     /// <summary>
@@ -1015,22 +1019,26 @@ public static class LmRules
                     var max = nums.Max();
 
                     // 边界检查：接末尾时右边得还有格，否则会算出 x=130
-                    // 拖到棋盘外，鼠标落点无效。
+                    // 边界检查：接末尾时右边得还有格，接头部时左边得还有格。
+                    // 不检查会算出 x=140 / x=-10，鼠标拖到棋盘外，落点无效。
                     //
-                    // X 为 0 表示调用方没填坐标（单元测试、或探针没给全），
+                    // 棋盘范围是 0..130（见 AllBoardRows 的说明），
+                    // 所以接末尾要求 maxX + 10 <= 130，接头部要求 minX - 10 >= 0。
+                    //
+                    // 「所有牌 X 都是 0」表示调用方没填坐标（单元测试），
                     // 这种情况不做边界限制，免得把合法局面误判成放不下。
                     var maxX = normal.Max(t => t.X);
                     var minX = normal.Min(t => t.X);
-                    var hasCoords = maxX > 0;
+                    var hasCoords = normal.Any(t => t.X != 0 || t.Y != 0);
 
                     if (tile.Num == min - 1 && tile.Num >= 1)
                     {
-                        if (!hasCoords || minX >= MinBoardCol + 10)
+                        if (!hasCoords || minX - 10 >= MinBoardCol)
                             result.Add((g, tile, false));
                     }
                     else if (tile.Num == max + 1 && tile.Num <= 13)
                     {
-                        if (!hasCoords || maxX <= 110)
+                        if (!hasCoords || maxX + 10 <= MaxBoardCol)
                             result.Add((g, tile, true));
                     }
                 }
