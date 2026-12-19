@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using RailwayTour.Core.Ai;
 using RailwayTour.Core.Automation;
 using RailwayTour.Core.Models;
@@ -235,7 +235,12 @@ public sealed class LmBot : IGameBot
         {
             var raw = await _exec(LmScripts.DrawTile(), ct);
             await _log($"[{_options.Nickname}] 出不了牌，摸一张: {ResultText(raw)}");
-            if (IsOk(raw)) _lastActionKey = key;
+            if (IsOk(raw))
+            {
+                _lastActionKey = key;
+                // 摸完牌整理一下，下一回合定位更干净
+                await _exec(LmScripts.SortHand(), ct);
+            }
             await Task.Delay(_options.ActionDelayMs, ct);
             return true;
         }
@@ -249,6 +254,7 @@ public sealed class LmBot : IGameBot
             await _exec(LmScripts.ResetTurn(), ct);
             await Task.Delay(600, ct);
             await _exec(LmScripts.DrawTile(), ct);
+            await _exec(LmScripts.SortHand(), ct);
 
             // 已经清过了，下一手不用再清（再点一次会让页面滚动、坐标失效）
             _needsReset = false;
@@ -280,6 +286,7 @@ public sealed class LmBot : IGameBot
             await _exec(LmScripts.ResetTurn(), ct);
             await Task.Delay(600, ct);
             await _exec(LmScripts.DrawTile(), ct);
+            await _exec(LmScripts.SortHand(), ct);
             _needsReset = true;
             _lastActionKey = key;
             await Task.Delay(_options.ActionDelayMs, ct);
@@ -347,6 +354,10 @@ public sealed class LmBot : IGameBot
             await _exec(LmScripts.ResetTurn(), ct);
             await Task.Delay(700, ct);
             _needsReset = false;
+
+            // 清空后手牌会留下空位，整理一下再开始算牌
+            await _exec(LmScripts.SortHand(), ct);
+            await Task.Delay(250, ct);
         }
 
         var placed = 0;
@@ -401,6 +412,16 @@ public sealed class LmBot : IGameBot
 
                 var landed = await DragOneTileAsync(
                     tile, ColorKey(tile.Color), skip, startCol + i * 10, boardY, ct);
+
+                // 每拖完一张就整理一次手牌。
+                //
+                // 手牌被拖走一张后会留下空位（截图里就是 1 _ 2 _ 5 _ 8 _ 12 这样
+                // 一个个洞）。不整理的话：
+                //   · 下一张牌的定位要跳过这些洞，容易找错位置
+                //   · 手牌换行（超过 13 张换第二行）的判断也会错
+                // 整理后牌会靠拢，坐标干净很多。
+                if (landed)
+                    await _exec(LmScripts.SortHand(), ct);
 
                 // 落点被已有牌占着 → 重新找一个空位重试。
                 //
