@@ -14,6 +14,33 @@ public enum LmColor
     Wild
 }
 
+/// <summary>
+/// 百搭的种类。
+///
+/// 豪华版有 **四种** 百搭，规则完全不同，绝不能混为一谈：
+///   传统 🌝  代替任意一张牌
+///   双重 ⏩  顺组里代替**两张连续**数字；群组里代表两张同数字不同色
+///   变色 🌓  只能用于顺组，代替一张牌，且**前后两张颜色必须不同**
+///   镜像 🪞  置于中央，左右两侧必须**完全镜像对称**；数值记 0
+///
+/// 之前把所有非数字牌都当成「传统百搭」，结果算出
+/// `5 6 7 8 10 11 🪞 🪞` 这种非法牌组 —— 镜像卡不能那样用。
+/// </summary>
+public enum LmWildKind
+{
+    None = 0,
+    /// <summary>传统百搭 🌝：任意牌。</summary>
+    Normal,
+    /// <summary>双重百搭 ⏩：顶两张连续数字。</summary>
+    Double,
+    /// <summary>变色百搭 🌓：只用于顺组，且两侧颜色必须不同。</summary>
+    ColorChange,
+    /// <summary>镜像百搭 🪞：两侧必须镜像对称，数值 0。</summary>
+    Mirror,
+    /// <summary>认不出来的道具牌。</summary>
+    Unknown
+}
+
 /// <summary>一张拉密牌。</summary>
 public sealed class LmTile
 {
@@ -27,6 +54,14 @@ public sealed class LmTile
 
     /// <summary>是否百搭。</summary>
     public bool Wild { get; set; }
+
+    /// <summary>
+    /// 百搭的种类（非百搭时是 <see cref="LmWildKind.None"/>）。
+    ///
+    /// 四种百搭规则完全不同，必须分开处理：
+    /// 镜像卡两侧要对称、双重卡顶两张、变色卡两侧异色。
+    /// </summary>
+    public LmWildKind WildKind { get; set; }
 
     /// <summary>手牌里的横坐标（用于定位点击位置）。</summary>
     public double X { get; set; }

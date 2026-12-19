@@ -56,6 +56,26 @@ public static class LmRules
             return false;
         }
 
+        // ---------- 镜像百搭 🪞：单独的规则，必须先判 ----------
+        //
+        // 镜像卡放在**正中央**，左右两侧的牌必须完全镜像对称：
+        //   顺组镜像：3 4 [🪞] 4 3   （左边和右边一模一样，顺序相反）
+        //   群组镜像：3 3 [🪞] 3 3   （同数字、颜色镜像）
+        // 它的数值记 0。
+        //
+        // 绝不能把它当普通百搭用 —— 现场就是 `5 6 7 8 10 11 🪞 🪞`
+        // 被页面红框拒绝，因为左右根本不对称。
+        var mirrorCount = tiles.Count(t => t.WildKind == LmWildKind.Mirror);
+        if (mirrorCount > 0)
+            return ValidateMirrorGroup(tiles, mirrorCount, out reason);
+
+        // ---------- 双重百搭 ⏩：顶两张连续数字 ----------
+        //
+        // 顺组里它顶两张连续的数（如 5 6 [⏩] 9 → 5 6 7 8 9）；
+        // 群组里它代表两张同数字不同色。
+        // 所以它比普通百搭「多占一格」，计算跨度时要按 2 张算。
+        var doubleCount = tiles.Count(t => t.WildKind == LmWildKind.Double);
+
         // ---------- 群组：同数字、颜色互异 ----------
         var setCandidate = normal.All(t => t.Num == normal[0].Num);
         if (setCandidate)
@@ -75,7 +95,18 @@ public static class LmRules
         }
 
         // ---------- 顺组：同色、数字连续 ----------
-        var runCandidate = normal.All(t => t.Color == normal[0].Color);
+        //
+        // ⚠ 有变色百搭 🌓 时不能要求「全部同色」——
+        // 变色卡的作用就是把两种颜色的顺子接起来，
+        // 比如 3红 4红 [🌓] 6蓝 7蓝 本身就是两段不同颜色。
+        // 之前这里先判同色，导致合法的变色顺组被误判成
+        // 「既不是群组也不是顺组」，Bot 于是永远出不了这种牌。
+        var hasColorChange = tiles.Any(t => t.WildKind == LmWildKind.ColorChange);
+
+        var runCandidate = hasColorChange
+            ? normal.Select(t => t.Color).Distinct().Count() <= 2   // 变色卡最多接两种颜色
+            : normal.All(t => t.Color == normal[0].Color);
+
         if (!runCandidate)
         {
             reason = "既不是群组也不是顺组（颜色/数字不匹配）";
@@ -98,6 +129,19 @@ public static class LmRules
             return false;
         }
 
+        // ---------- 变色百搭 🌓：两侧颜色必须不同 ----------
+        //
+        // 官方规则：变色卡只能用于顺组，它代替一张牌，并且
+        // **它前后的两张牌颜色必须不同** —— 这正是「变色」的含义：
+        // 用它把两种颜色的顺子接起来，例如 3红 4红 [🌓] 6蓝 7蓝。
+        //
+        // 所以 10红 12红 13红 + 🌓 是**非法**的：全是红色，变色卡没有意义。
+        // 现场就是这一手被页面红框拒绝，而 Bot 因为没校验，
+        // 一直死磕这个不成立的解，反复重试同一手。
+        var colorChangeCount = tiles.Count(t => t.WildKind == LmWildKind.ColorChange);
+        if (colorChangeCount > 0 && !ValidateColorChangeInRun(tiles, out reason))
+            return false;
+
         // 顺组总长度不能超过 13（1..13 一共 13 个数字）。
         // 这一条必须单独查：光看「两端还有位置」不够，
         // 比如 6,7 + 8 张百搭，两端确实有位置，但 10 张牌
@@ -109,18 +153,19 @@ public static class LmRules
         }
 
         // 有百搭时，百搭可以补在两端，也可以补在中间，
-        // 所以「跨度」不是固定的 —— 只要真牌之间的空洞不超过百搭数，
+        // 所以「跨度」不是固定的 —— 只要真牌之间的空洞不超过百搭能覆盖的位置数，
         // 剩下的百搭补两端即可。
         //
-        // 例：3,4 + 1 百搭 → 真牌跨度 2，中间空洞 0，
-        //     剩 1 张百搭补到 5（或 2）→ 合法。
+        // ⚠ 双重百搭 ⏩ 顶**两个**位置，所以它能填的洞比普通百搭多一个。
+        // 例：5 6 [⏩] 9 → 中间缺 7、8 两个位置，一个双重卡正好补上。
         var span = nums[^1] - nums[0] + 1;
         var innerHoles = span - nums.Count;      // 真牌之间的空洞
-        var spareWilds = wilds - innerHoles;     // 补完内部后还剩几张
+        var capacity = wilds + doubleCount;      // 百搭能覆盖的位置总数
+        var spareWilds = capacity - innerHoles;  // 补完内部后还剩几个位置
 
-        if (innerHoles > wilds)
+        if (innerHoles > capacity)
         {
-            reason = $"顺组不连续（中间缺 {innerHoles} 个位置，但只有 {wilds} 张百搭）";
+            reason = $"顺组不连续（中间缺 {innerHoles} 个位置，但百搭只能补 {capacity} 个）";
             return false;
         }
 
@@ -135,7 +180,9 @@ public static class LmRules
         // 剩 3 张只能往两边摊，摊到 14/15/16 就越界了。
         if (spareWilds > 0)
         {
-            var total = nums.Count + wilds;   // 补完后整组张数 = 跨度
+            // 补完后整组展开成连续区间，跨度 = 真牌数 + 百搭能覆盖的位置数
+            // （双重百搭 ⏩ 占 2 个位置）
+            var total = nums.Count + capacity;
 
             // 这个区间能不能装下 total 张、且覆盖所有真牌？
             // 需要存在 lo 使 lo <= nums[0] 且 lo + total - 1 >= nums[^1] 且 1 <= lo、lo+total-1 <= 13
@@ -153,6 +200,192 @@ public static class LmRules
     }
 
     /// <summary>
+    /// 校验变色百搭 🌓 在顺组里的用法。
+    ///
+    /// 规则：变色卡代替一张牌，并且它**前后的两张牌颜色必须不同**。
+    /// 它的作用就是把两种颜色的顺子接起来：
+    ///   3红 4红 [🌓] 6蓝 7蓝   ← 合法：左边红、右边蓝
+    ///   10红 12红 13红 [🌓]    ← 非法：全是红，变色卡没意义
+    ///
+    /// 判断方式：按「变色卡分界」把牌切成若干段，
+    /// 相邻两段的颜色必须不同，且每段内部同色。
+    /// </summary>
+    private static bool ValidateColorChangeInRun(IReadOnlyList<LmTile> tiles, out string reason)
+    {
+        reason = string.Empty;
+
+        // 按变色卡的位置切段
+        var segments = new List<List<LmTile>>();
+        var cur = new List<LmTile>();
+
+        foreach (var t in tiles)
+        {
+            if (t.WildKind == LmWildKind.ColorChange)
+            {
+                segments.Add(cur);
+                cur = new List<LmTile>();
+            }
+            else
+            {
+                cur.Add(t);
+            }
+        }
+        segments.Add(cur);
+
+        // 段数 = 变色卡数 + 1；每段都必须有真牌（否则变色卡贴边，无处变色）
+        if (segments.Count < 2)
+        {
+            reason = "变色百搭必须夹在两组不同颜色的牌之间";
+            return false;
+        }
+
+        var segColors = new List<LmColor>();
+        foreach (var seg in segments)
+        {
+            var real = seg.Where(t => !t.Wild).ToList();
+
+            // 段内除了普通百搭，必须有真牌来确定颜色
+            if (real.Count == 0)
+            {
+                reason = "变色百搭两侧都必须有数字牌，且两侧颜色必须不同";
+                return false;
+            }
+
+            var colors = real.Select(t => t.Color).Distinct().ToList();
+            if (colors.Count > 1)
+            {
+                reason = "变色百搭同一侧不能出现两种颜色";
+                return false;
+            }
+
+            segColors.Add(colors[0]);
+        }
+
+        // 相邻两段颜色必须不同
+        for (var i = 1; i < segColors.Count; i++)
+        {
+            if (segColors[i] == segColors[i - 1])
+            {
+                reason = "变色百搭两侧的颜色必须不同"
+                       + $"（两侧都是 {ColorName(segColors[i])}）";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static string ColorName(LmColor c) => c switch
+    {
+        LmColor.Red => "红色",
+        LmColor.Black => "黑色",
+        LmColor.Blue => "蓝色",
+        LmColor.Orange => "橙色",
+        _ => "未知"
+    };
+
+    /// <summary>
+    /// 校验镜像牌组 🪞。
+    ///
+    /// 规则（官方）：
+    ///   · 镜像卡必须在**正中央**
+    ///   · 左右两侧必须完全镜像对称，且各自本身是合法牌组
+    ///   · 数值记 0（破冰时不计分）
+    ///
+    /// 两种形态：
+    ///   顺组镜像：3 4 [🪞] 4 3   左边 3,4 右边 4,3（同色、倒序）
+    ///   群组镜像：3 3 [🪞] 3 3   左右都是同数字不同色
+    ///
+    /// 注意：镜像卡**不能**当普通百搭去补缺口，
+    /// 所以 `5 6 7 8 10 11 🪞 🪞` 这种必须判非法 —— 左右不对称。
+    /// </summary>
+    private static bool ValidateMirrorGroup(
+        IReadOnlyList<LmTile> tiles, int mirrorCount, out string reason)
+    {
+        reason = string.Empty;
+
+        // 一组里只能有一张镜像卡（它是「镜子」，两张没有意义）
+        if (mirrorCount > 1)
+        {
+            reason = "一组里最多一张镜像百搭";
+            return false;
+        }
+
+        var idx = -1;
+        for (var i = 0; i < tiles.Count; i++)
+            if (tiles[i].WildKind == LmWildKind.Mirror) { idx = i; break; }
+
+        var left = tiles.Take(idx).ToList();
+        var right = tiles.Skip(idx + 1).ToList();
+
+        // 两侧张数必须相同
+        if (left.Count != right.Count)
+        {
+            reason = $"镜像两侧张数必须相同（左 {left.Count} 张、右 {right.Count} 张）";
+            return false;
+        }
+
+        // 两侧各至少要两张 —— 因为每侧本身要是合法牌组（至少 3 张），
+        // 但镜像卡算中间，所以两侧各 2 张起（合起来 5 张）。
+        // 官方示例最小的就是 2 3 [🪞] 3 2。
+        if (left.Count < 2)
+        {
+            reason = "镜像两侧各至少两张牌";
+            return false;
+        }
+
+        var ln = left.Select(t => t.Num).ToList();
+        var rn = right.Select(t => t.Num).ToList();
+
+        // ---------- 形态 A：顺组镜像 ----------
+        // 左边递增、右边递减，且数字完全对称：3 4 [🪞] 4 3
+        var runMirror = true;
+        for (var i = 0; i < ln.Count; i++)
+        {
+            if (ln[i] != rn[rn.Count - 1 - i]) { runMirror = false; break; }
+        }
+
+        if (runMirror)
+        {
+            // 顺组镜像：左侧必须同色且连续递增
+            var lcolors = left.Select(t => t.Color).Distinct().ToList();
+            if (lcolors.Count == 1 && lcolors[0] != LmColor.Wild)
+            {
+                var ascending = true;
+                for (var i = 1; i < ln.Count; i++)
+                    if (ln[i] != ln[i - 1] + 1) { ascending = false; break; }
+
+                if (ascending)
+                    return true;   // 合法顺组镜像
+            }
+
+            // 也可能是群组镜像：3 3 [🪞] 3 3（同数字、颜色互异）
+            if (ln.All(n => n == ln[0]))
+            {
+                var allColors = left.Concat(right)
+                    .Where(t => !t.Wild)
+                    .Select(t => t.Color)
+                    .ToList();
+
+                // 每侧内部颜色不能重复，且两侧同位置颜色一致
+                var lc = left.Where(t => !t.Wild).Select(t => t.Color).ToList();
+                var rc = right.Where(t => !t.Wild).Select(t => t.Color).ToList();
+                var sameColors = lc.Count == rc.Count
+                              && lc.Zip(rc, (a, b) => a == b).All(x => x);
+
+                if (sameColors && lc.Distinct().Count() == lc.Count)
+                    return true;   // 合法群组镜像
+            }
+
+            reason = "镜像两侧必须是合法的顺组或群组";
+            return false;
+        }
+
+        reason = $"镜像两侧不对称（左 {string.Join(",", ln)}、右 {string.Join(",", rn)}）";
+        return false;
+    }
+
+    /// <summary>
     /// 一组牌的分数。
     ///
     /// 百搭按它**实际代表的数字**计分 —— 这很关键：
@@ -163,7 +396,10 @@ public static class LmRules
     public static int Score(IReadOnlyList<LmTile> tiles)
     {
         var normal = tiles.Where(t => !t.Wild).ToList();
-        var wilds = tiles.Count(t => t.Wild);
+
+        // 镜像卡数值记 0（官方规则），不参与计分。
+        // 其他百搭（传统/双重/变色）按它实际代表的数字计分。
+        var wilds = tiles.Count(t => t.Wild && t.WildKind != LmWildKind.Mirror);
         var baseScore = normal.Sum(t => t.Num);
 
         if (wilds == 0 || normal.Count == 0) return baseScore;
@@ -179,8 +415,12 @@ public static class LmRules
         // 顺组：先补内部的洞，剩下的补两端
         var nums = normal.Select(t => t.Num).Distinct().OrderBy(n => n).ToList();
         var span = nums[^1] - nums[0] + 1;
+
+        // 双重百搭 ⏩ 顶**两个**位置，所以它能填的洞比普通百搭多一个。
+        var doubleCount = tiles.Count(t => t.WildKind == LmWildKind.Double);
+        var covered = wilds + doubleCount;   // 能覆盖的空位数
         var innerHoles = span - nums.Count;
-        var spare = wilds - innerHoles;
+        var spare = covered - innerHoles;
 
         // 内部洞的分数：把缺的数字都算上
         var holeScore = 0;
@@ -429,19 +669,81 @@ public static class LmRules
         var restructured = FindRestructurePlays(snap, usedHand);
         result.AddRange(restructured);
 
-        // 4) 剩下的手牌自己组新牌组
-        var remainingHand = snap.Hand
-            .Where(t => !usedHand.Contains($"{t.Num}:{t.Color}:{t.Wild}"))
-            .ToList();
-
-        foreach (var g in FindAllGroups(remainingHand))
+        // 4) 剩下的手牌反复组新牌组，直到再也组不出。
+        //
+        // ⚠ 这里必须是**循环**，不能只跑一遍 FindAllGroups。
+        // 一回合可以部署多个牌组，目标是尽量把手牌打空；
+        // 只跑一遍的话，手里 `10蓝 10蓝 10红 11橙 11蓝 11蓝 12蓝 12蓝 12橙`
+        // 这种能拆出好几组的牌，只会出一两组就停手，
+        // 剩下的全砸在手里 —— 现场截图就是这样，26 张只出了 8 张。
+        //
+        // ⚠ 也不能只用「张数最多优先」这一种贪心：
+        // 手里有 1 组 5 张 + 2 组各 3 张（共 6 张）时，
+        // 先拿 5 张那组会导致剩下 6 张再也组不起来，出牌数反而更少。
+        // 所以跑几种不同的排序策略，取「出牌张数最多」的那个。
+        var pool = new List<LmTile>(snap.Hand);
+        foreach (var t in snap.Hand)
         {
-            if (g.Any(t => usedHand.Contains($"{t.Num}:{t.Color}:{t.Wild}"))) continue;
-            foreach (var t in g) usedHand.Add($"{t.Num}:{t.Color}:{t.Wild}");
-            result.Add(new LmPlayGroup { Tiles = g, Source = LmGroupSource.Hand });
+            if (usedHand.Contains($"{t.Num}:{t.Color}:{t.Wild}"))
+                pool.Remove(t);
         }
 
+        List<List<LmTile>>? bestPicked = null;
+
+        // 三种贪心策略：张数优先 / 分数优先 / 张数少优先（尽量多拆几组）
+        var orderings = new Func<List<List<LmTile>>, List<List<LmTile>>>[]
+        {
+            g => g.OrderByDescending(x => x.Count).ThenByDescending(x => Score(x)).ToList(),
+            g => g.OrderByDescending(x => Score(x)).ThenByDescending(x => x.Count).ToList(),
+            g => g.OrderBy(x => x.Count).ThenByDescending(x => Score(x)).ToList()
+        };
+
+        foreach (var order in orderings)
+        {
+            var picked = GreedyPickAll(pool, order);
+            if (bestPicked == null || picked.Count > bestPicked.Count)
+                bestPicked = picked;
+        }
+
+        foreach (var g in bestPicked ?? new List<List<LmTile>>())
+            result.Add(new LmPlayGroup { Tiles = g, Source = LmGroupSource.Hand });
+
         return result;
+    }
+
+    /// <summary>
+    /// 反复挑牌组直到挑不出来，返回所有挑中的组。
+    /// <paramref name="order"/> 决定每次挑哪一个候选。
+    /// </summary>
+    private static List<List<LmTile>> GreedyPickAll(
+        List<LmTile> pool, Func<List<List<LmTile>>, List<List<LmTile>>> order)
+    {
+        var picked = new List<List<LmTile>>();
+        var work = new List<LmTile>(pool);
+
+        while (true)
+        {
+            var candidates = FindAllGroups(work)
+                .Where(g => g.Count > 0 && IsValidGroup(g, out _))
+                .ToList();
+
+            if (candidates.Count == 0) break;
+
+            var pick = order(candidates)[0];
+
+            // 从池子里按引用移除，避免同数字同色的多张被一起吞掉
+            foreach (var t in pick)
+            {
+                var idx = work.FindIndex(x => ReferenceEquals(x, t));
+                if (idx < 0)
+                    idx = work.FindIndex(x => x.Num == t.Num && x.Color == t.Color && x.Wild == t.Wild);
+                if (idx >= 0) work.RemoveAt(idx);
+            }
+
+            picked.Add(pick);
+        }
+
+        return picked;
     }
 
     /// <summary>

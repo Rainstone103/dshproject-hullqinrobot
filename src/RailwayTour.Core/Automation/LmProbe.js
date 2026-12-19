@@ -1,4 +1,4 @@
-/*
+﻿/*
  * 拉密（Rummikub）页面探测脚本。
  *
  * 页面用 **SVG** 渲染，不是 DOM 文本。实地抓取确认的结构：
@@ -77,7 +77,24 @@
 
       var numText = norm(text.textContent);
       var num = parseInt(numText, 10);
-      var isWild = !/^\d+$/.test(numText);   // 百搭牌显示的不是数字
+
+      // 百搭牌显示的不是数字，而是表情图标。
+      //
+      // ⚠ 豪华版有四种百搭，规则完全不同，不能一律当「传统百搭」：
+      //   🌝 传统：代替任意一张牌
+      //   ⏩ 双重：顺组里顶两张连续数字
+      //   🌓 变色：只用于顺组，且两侧颜色必须不同
+      //   🪞 镜像：两侧必须镜像对称，数值 0
+      // 混用会算出非法牌组（现场就是 5 6 7 8 10 11 🪞 🪞 被红框拒绝）。
+      var isWild = !/^\d+$/.test(numText);
+      var wildKind = 'none';
+      if (isWild) {
+        if (numText.indexOf('🪞') >= 0 || numText.indexOf('🔮') >= 0) wildKind = 'mirror';
+        else if (numText.indexOf('⏩') >= 0) wildKind = 'double';
+        else if (numText.indexOf('🌓') >= 0) wildKind = 'colorChange';
+        else if (numText.indexOf('🌝') >= 0) wildKind = 'normal';
+        else wildKind = 'unknown';
+      }
 
       all.push({
         x: tx,
@@ -85,7 +102,8 @@
         num: isNaN(num) ? 0 : num,
         label: numText,
         color: colorOf(text.getAttribute('fill')),
-        wild: isWild
+        wild: isWild,
+        wildKind: wildKind
       });
     });
 
@@ -243,7 +261,7 @@
     hasBrokenIce: hasBrokenIce,
     deckMode: deckMode,
     hand: handTiles.map(function (t) {
-      return { num: t.num, label: t.label, color: t.color, wild: t.wild, x: t.x, y: t.y };
+      return { num: t.num, label: t.label, color: t.color, wild: t.wild, wildKind: t.wildKind, x: t.x, y: t.y };
     }),
     board: boardGroups.map(function (g, idx) {
       return {
@@ -253,7 +271,7 @@
           // ⚠ 必须带上 y！漏掉的话每张棋盘牌的 Y 都是 0，
           // 「找空位」就会以为 (10,10) 还空着，把新牌摞到已有的牌上，
           // 页面报「这里已经有牌了」/ 判定无效，牌弹回来。
-          return { num: t.num, label: t.label, color: t.color, wild: t.wild, x: t.x, y: t.y };
+          return { num: t.num, label: t.label, color: t.color, wild: t.wild, wildKind: t.wildKind, x: t.x, y: t.y };
         })
       };
     }),

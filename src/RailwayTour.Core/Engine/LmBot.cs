@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using RailwayTour.Core.Ai;
 using RailwayTour.Core.Automation;
 using RailwayTour.Core.Models;
@@ -59,6 +59,18 @@ public sealed class LmBot : IGameBot
     private bool _deckApplied;
     private LmSnapshot? _lastSnapshot;
     private string? _lastActionKey;
+
+    /// <summary>
+    /// 被页面拒绝过的出牌方案（指纹 → 时间）。
+    ///
+    /// 为什么需要：页面拒绝一手牌后，Bot 会摸一张再试，
+    /// 手牌变了但「能组出来的牌组」往往没变 —— 于是又算出**完全一样的一手**，
+    /// 再次被拒，如此循环。现场日志里
+    /// `10红 12红 13红 百搭` 连试 6 次、每次间隔 13 秒，就是这么来的。
+    ///
+    /// 记下指纹后，规划时直接跳过这些方案，逼它换一手或老实摸牌。
+    /// </summary>
+    private readonly Dictionary<string, DateTime> _rejectedPlans = new();
     private bool _needsReset;
 
     private readonly ReplaySession _replay = new();
@@ -207,6 +219,27 @@ public sealed class LmBot : IGameBot
         return false;
     }
 
+    /// <summary>
+    /// 单个牌组的指纹。用「牌面 + 分组结构」生成，
+    /// 不依赖手牌顺序或坐标，所以同一组牌每次算出的指纹一致。
+    /// </summary>
+    private static string GroupFingerprint(LmPlayGroup g)
+    {
+        return string.Join(",", g.Tiles
+            .Select(t => $"{t.Color}:{t.Num}:{t.WildKind}")
+            .OrderBy(s => s, StringComparer.Ordinal));
+    }
+
+    /// <summary>清掉超过 10 分钟的拒绝记录，避免永久封死某些组合。</summary>
+    private void PruneRejectedPlans()
+    {
+        if (_rejectedPlans.Count == 0) return;
+
+        var cutoff = DateTime.UtcNow.AddMinutes(-10);
+        foreach (var k in _rejectedPlans.Where(kv => kv.Value < cutoff).Select(kv => kv.Key).ToList())
+            _rejectedPlans.Remove(k);
+    }
+
     private async Task<bool> PlayAsync(LmSnapshot snap, CancellationToken ct)
     {
         if (!snap.MyTurn)
@@ -230,6 +263,26 @@ public sealed class LmBot : IGameBot
         // 可以取一张 13 组成 11-12-13 顺组）。
         // 只会自己组新牌组的话，场上有能接的牌也接不上，手牌越摸越多。
         var plan = LmRules.PlanPlay(snap);
+
+        // 剔掉被页面拒绝过的组合。
+        //
+        // 注意：只剔掉**那一组**，不要清空整个方案 ——
+        // 一手牌通常能组出好几组，页面可能只拒绝了其中一组。
+        // 整手清掉的话 Bot 会连着好几轮「跳过」然后只能摸牌，
+        // 现场就是这样卡住的。
+        if (_rejectedPlans.Count > 0)
+        {
+            var before = plan.Count;
+            plan = plan
+                .Where(pg => !_rejectedPlans.ContainsKey(GroupFingerprint(pg)))
+                .ToList();
+
+            if (plan.Count < before)
+                await _log($"[{_options.Nickname}] 跳过 {before - plan.Count} 个被拒过的组合");
+        }
+
+        // 黑名单只保留最近 10 分钟，避免永久封死某些组合
+        PruneRejectedPlans();
 
         if (plan.Count == 0)
         {
@@ -280,6 +333,12 @@ public sealed class LmBot : IGameBot
         if (rejected)
         {
             await _log($"[{_options.Nickname}] ⚠ 页面拒绝这手牌：{toast}");
+
+            // 记下这手牌里每一个组，别再原样重试。
+            // 页面拒绝后手牌会变（摸了一张），但能组的牌组往往没变，
+            // 不记的话 Bot 会算出同一手、再被拒，无限循环。
+            foreach (var g in plan)
+                _rejectedPlans[GroupFingerprint(g)] = DateTime.UtcNow;
 
             // 必须立刻清空：被拒绝的牌会留在桌上变成散牌，
             // 整桌非法之后每一手都会被拒，Bot 就彻底卡死了。
@@ -774,6 +833,7 @@ internal sealed class LmTileDto
     public string Label { get; set; } = string.Empty;
     public string Color { get; set; } = "unknown";
     public bool Wild { get; set; }
+    public string WildKind { get; set; } = "none";
     public double X { get; set; }
     public double Y { get; set; }
 
@@ -791,6 +851,15 @@ internal sealed class LmTileDto
             _ => LmColor.Unknown
         },
         Wild = Wild,
+        WildKind = WildKind switch
+        {
+            "normal" => LmWildKind.Normal,
+            "double" => LmWildKind.Double,
+            "colorChange" => LmWildKind.ColorChange,
+            "mirror" => LmWildKind.Mirror,
+            "unknown" => LmWildKind.Unknown,
+            _ => Wild ? LmWildKind.Normal : LmWildKind.None
+        },
         X = X,
         Y = Y
     };

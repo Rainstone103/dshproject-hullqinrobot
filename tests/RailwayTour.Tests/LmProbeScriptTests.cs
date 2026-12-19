@@ -63,6 +63,40 @@ public class LmProbeScriptTests
         Assert.Contains("checked", js);
     }
 
+    [Fact]
+    public void ProbeScriptDistinguishesFourWildKinds()
+    {
+        // 豪华版四种百搭规则完全不同，必须分开识别：
+        //   🌝 传统、⏩ 双重、🌓 变色、🪞 镜像
+        // 混成一类会算出非法牌组（现场 5 6 7 8 10 11 🪞 🪞 被红框拒绝）。
+        var js = LmProbe.ProbeScript;
+
+        Assert.Contains("wildKind", js);
+        Assert.Contains("mirror", js);
+        Assert.Contains("double", js);
+        Assert.Contains("colorChange", js);
+
+        // 四个图标本身都要在脚本里（注意 🪞 是代理对，不能用单 char 比较）
+        Assert.Contains("🪞", js);
+        Assert.Contains("⏩", js);
+        Assert.Contains("🌓", js);
+        Assert.Contains("🌝", js);
+    }
+
+    [Fact]
+    public void ProbeScriptSerializesWildKindForBothHandAndBoard()
+    {
+        // 手牌和棋盘的牌都要带上 wildKind，
+        // 漏掉的话 C# 侧会全部退化成「传统百搭」。
+        var js = LmProbe.ProbeScript;
+
+        var handSection = ExtractSection(js, "hand: handTiles.map", "board: boardGroups.map");
+        Assert.Contains("wildKind: t.wildKind", handSection);
+
+        var boardSection = ExtractSection(js, "board: boardGroups.map", "seats:");
+        Assert.Contains("wildKind: t.wildKind", boardSection);
+    }
+
     /// <summary>截取 [startMarker, endMarker) 之间的脚本片段。</summary>
     private static string ExtractSection(string text, string startMarker, string endMarker)
     {
