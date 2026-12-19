@@ -71,6 +71,15 @@ public sealed class LmBot : IGameBot
     /// 记下指纹后，规划时直接跳过这些方案，逼它换一手或老实摸牌。
     /// </summary>
     private readonly Dictionary<string, DateTime> _rejectedPlans = new();
+
+    /// <summary>「开始游戏」不可点的日志只打一次，避免刷屏。</summary>
+    private bool _startBlockedLogged;
+
+    /// <summary>等座位坐满的轮数。</summary>
+    private int _seatWaitRounds;
+
+    /// <summary>「按实际人数开局」的日志只打一次。</summary>
+    private bool _shrunkLogged;
     private bool _needsReset;
 
     private readonly ReplaySession _replay = new();
@@ -186,11 +195,41 @@ public sealed class LmBot : IGameBot
     {
         var occupied = snap.Seats.Count(s => s.Occupied);
 
-        if (!_playerCountApplied && _options.PlayerCount >= 2)
+        // 人数要按「实际坐下几个人」来定，不能照抄下拉框。
+        //
+        // ⚠ 这是「LLM 会卡住」的真正原因之一：
+        // 下拉框默认 4 人，但只加了 2 个 AI 时，页面是 4 人局却只坐 2 人，
+        // 「开始游戏」永远不可点，房主 Bot 就一直卡在大厅
+        //（现场连刷 15 次「已点开始游戏」，刷了 100 多秒）。
+        //
+        // 所以：坐了几个人就用几人局。只有用户明确要求的人数
+        // 大于实际座位数时，才等一等（可能还有 AI 正在加入）。
+        var want = _options.PlayerCount >= 2 ? _options.PlayerCount : occupied;
+
+        if (occupied >= 2 && want > occupied)
         {
-            var raw = await _exec(LmScripts.ConfigurePlayers(_options.PlayerCount), ct);
+            // 还没坐满 —— 先等一会，别急着把人数降下来
+            if (_seatWaitRounds < 12)
+            {
+                _seatWaitRounds++;
+                await Task.Delay(_options.PollIntervalMs, ct);
+                return false;
+            }
+
+            // 等太久还是没坐满 → 就用当前人数开局
+            if (!_shrunkLogged)
+            {
+                _shrunkLogged = true;
+                await _log($"[{_options.Nickname}] 只坐了 {occupied} 人，按 {occupied} 人开局");
+            }
+            want = occupied;
+        }
+
+        if (!_playerCountApplied && want >= 2)
+        {
+            var raw = await _exec(LmScripts.ConfigurePlayers(want), ct);
             _playerCountApplied = true;
-            await _log($"[{_options.Nickname}] 人数设为 {_options.PlayerCount}: {ResultText(raw)}");
+            await _log($"[{_options.Nickname}] 人数设为 {want}: {ResultText(raw)}");
             await Task.Delay(_options.ActionDelayMs, ct);
             return true;
         }
@@ -207,17 +246,155 @@ public sealed class LmBot : IGameBot
         if (occupied >= 2)
         {
             var raw = await _exec(LmScripts.StartGame(), ct);
-            await _log($"[{_options.Nickname}] 开始游戏: {ResultText(raw)}");
+            var text = ResultText(raw);
+
             if (IsOk(raw))
             {
+                await _log($"[{_options.Nickname}] 开始游戏: {text}");
                 await Task.Delay(2500, ct);
                 return true;
             }
+
+            // 按钮不可点：说明座位或配置还没满足。
+            // 别每轮都刷一条日志、也别死循环重试 ——
+            // 现场就是这里连刷 15 次「已点开始游戏」刷了 100 秒，
+            // 游戏永远开不起来，看着就像卡死了。
+            if (!_startBlockedLogged)
+            {
+                _startBlockedLogged = true;
+                await _log($"[{_options.Nickname}] 等待开局：{text}");
+            }
+
+            await Task.Delay(Math.Max(1500, _options.PollIntervalMs), ct);
+            return false;
         }
 
         await Task.Delay(_options.PollIntervalMs, ct);
         return false;
     }
+
+    /// <summary>
+    /// 让在线模型决定这一手。
+    ///
+    /// 返回 null 表示「模型没给可用方案，用本地算法」。
+    /// 返回空列表表示「模型明确说要摸牌」。
+    ///
+    /// ⚠ 模型输出必须逐条校验，任何一条不合格就整体退回本地算法：
+    ///   · 牌必须真在手里（按牌面 + 张数核对）
+    ///   · 每组必须是合法牌组（顺组/群组/百搭规则）
+    ///   · 破冰时合计要够 30 分
+    /// 模型经常给出「看起来合理但实际非法」的组合，
+    /// 不校验的话会被页面反复拒绝，Bot 就卡死了。
+    /// </summary>
+    private async Task<List<LmPlayGroup>?> TryLlmPlanAsync(LmSnapshot snap, CancellationToken ct)
+    {
+        try
+        {
+            var prompt = LmPromptBuilder.BuildUserPrompt(snap);
+
+            // 模型调用加独立超时。
+            //
+            // ⚠ 这一步不能无限等：TickAsync 用 IsBusy 串行化，
+            // 模型卡住时整个 Bot 都不动，页面上这个座位就一直不落子，
+            // 表现就是「LLM 会卡住」。超时立刻退回本地算法。
+            using var llmCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var timeoutSec = Math.Clamp(_options.Model.TimeoutSeconds, 10, 90);
+            llmCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+
+            var reply = await _ai!.ChatAsync(
+                _options.Model, LmPromptBuilder.SystemPrompt, prompt, llmCts.Token, "拉密决策");
+
+            if (!reply.Success)
+            {
+                await _log($"[{_options.Nickname}] 模型调用失败：{reply.Error}，改用本地算法");
+                return null;
+            }
+
+            var act = LmPromptBuilder.Parse(reply.Content);
+            if (act == null)
+            {
+                await _log($"[{_options.Nickname}] 模型输出无法解析，改用本地算法");
+                return null;
+            }
+
+            if (act.Action.Equals("DrawTile", StringComparison.OrdinalIgnoreCase))
+                return new List<LmPlayGroup>();
+
+            if (act.Groups.Count == 0)
+            {
+                await _log($"[{_options.Nickname}] 模型没给牌组，改用本地算法");
+                return null;
+            }
+
+            // ---------- 校验：牌必须真在手里 ----------
+            var remaining = new List<LmTile>(snap.Hand);
+            foreach (var g in act.Groups)
+            {
+                foreach (var t in g)
+                {
+                    var idx = remaining.FindIndex(h =>
+                        h.Wild == t.Wild &&
+                        (t.Wild || (h.Num == t.Num && h.Color == t.Color)));
+
+                    if (idx < 0)
+                    {
+                        await _log($"[{_options.Nickname}] 模型用了不在手里的牌"
+                                 + $"（{t.Label}），改用本地算法");
+                        return null;
+                    }
+                    remaining.RemoveAt(idx);
+                }
+            }
+
+            // ---------- 校验：每组必须合法 ----------
+            foreach (var g in act.Groups)
+            {
+                if (!LmRules.IsValidGroup(g, out var why))
+                {
+                    await _log($"[{_options.Nickname}] 模型给的牌组不合法（{why}），改用本地算法");
+                    return null;
+                }
+            }
+
+            // ---------- 校验：破冰门槛 ----------
+            if (!snap.HasBrokenIce)
+            {
+                var total = act.Groups.Sum(LmRules.Score);
+                if (total < LmRules.BreakIceThreshold)
+                {
+                    await _log($"[{_options.Nickname}] 模型方案只有 {total} 分，"
+                             + $"不够破冰 {LmRules.BreakIceThreshold} 分，改用本地算法");
+                    return null;
+                }
+            }
+
+            // 通过校验
+            if (!string.IsNullOrWhiteSpace(act.Reasoning))
+                await _log($"[{_options.Nickname}] 模型：{Trim(act.Reasoning, 120)}");
+
+            return act.Groups
+                .Select(g => new LmPlayGroup { Tiles = g, Source = LmGroupSource.Hand })
+                .ToList();
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // 模型超时（不是外部要求停止）→ 退回本地算法，绝不让 Bot 卡住
+            await _log($"[{_options.Nickname}] 模型超时，改用本地算法");
+            return null;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;   // 真的是外部停止，往上抛
+        }
+        catch (Exception ex)
+        {
+            await _log($"[{_options.Nickname}] 模型调用异常：{ex.Message}，改用本地算法");
+            return null;
+        }
+    }
+
+    private static string Trim(string s, int max) =>
+        s.Length <= max ? s : s[..max] + "…";
 
     /// <summary>
     /// 单个牌组的指纹。用「牌面 + 分组结构」生成，
@@ -262,7 +439,22 @@ public sealed class LmBot : IGameBot
         // 和「从场上牌组取牌重组」（比如场上 13,13,13,13，手里 11、12
         // 可以取一张 13 组成 11-12-13 顺组）。
         // 只会自己组新牌组的话，场上有能接的牌也接不上，手牌越摸越多。
-        var plan = LmRules.PlanPlay(snap);
+        var localPlan = LmRules.PlanPlay(snap);
+        var plan = localPlan;
+
+        // 用在线模型时，让模型决定这一手。
+        //
+        // ⚠ 模型的输出必须过规则引擎这一关：
+        //   牌必须真在手里、每组必须合法、破冰要够 30 分。
+        // 不合格就退回本地算法 —— 绝不能因为模型抽风就让 Bot 卡住不出牌。
+        if (!LocalBrain.IsLocal(_options.Model) && _ai != null)
+        {
+            var llmPlan = await TryLlmPlanAsync(snap, ct);
+            if (llmPlan != null && llmPlan.Count > 0)
+                plan = llmPlan;
+            else if (llmPlan != null && llmPlan.Count == 0 && localPlan.Count > 0)
+                await _log($"[{_options.Nickname}] 模型选择摸牌，改用本地算法的方案");
+        }
 
         // 剔掉被页面拒绝过的组合。
         //
@@ -279,6 +471,15 @@ public sealed class LmBot : IGameBot
 
             if (plan.Count < before)
                 await _log($"[{_options.Nickname}] 跳过 {before - plan.Count} 个被拒过的组合");
+        }
+
+        // 全被黑名单挡掉时，退回本地算法的完整方案，
+        // 否则 Bot 会一直摸牌（现场 A3 就是这样一直出不了牌）。
+        if (plan.Count == 0 && localPlan.Count > 0)
+        {
+            plan = localPlan;
+            _rejectedPlans.Clear();
+            await _log($"[{_options.Nickname}] 方案全被拒过，清空黑名单重试");
         }
 
         // 黑名单只保留最近 10 分钟，避免永久封死某些组合

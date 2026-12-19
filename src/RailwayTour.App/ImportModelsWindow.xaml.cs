@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using RailwayTour.Core.Settings;
 
 namespace RailwayTour.App;
@@ -99,18 +100,46 @@ public partial class ImportModelsWindow : Window
         var baseUrl = IsMainstream ? CurrentPreset.BaseUrl : BaseUrlBox.Text.Trim();
         var key = KeyBox.Password;
 
-        ProbeText.Text = "检测中…";
+        ShowProbe("检测中…", ProbeKind.Info);
         var result = await ModelDiscovery.ProbeAsync(baseUrl, key);
 
-        ProbeText.Text = result.Message;
-        if (!result.Ok) return;
+        if (!result.Ok)
+        {
+            ShowProbe(result.Message, ProbeKind.Error);
+            return;
+        }
 
         if (result.Models.Count > 0)
         {
             var keep = ModelCombo.Text;
             ModelCombo.ItemsSource = result.Models;
             ModelCombo.Text = result.Models.Contains(keep) ? keep : result.Models[0];
+            ShowProbe($"{result.Message}　共 {result.Models.Count} 个可用模型，已在下方选好。",
+                      ProbeKind.Success);
         }
+        else
+        {
+            ShowProbe(result.Message, ProbeKind.Success);
+        }
+    }
+
+    private enum ProbeKind { Info, Success, Error }
+
+    /// <summary>检测结果的提示条：成功绿色、失败红色，不用用户自己猜。</summary>
+    private void ShowProbe(string text, ProbeKind kind)
+    {
+        ProbeText.Text = text;
+        ProbePanel.Visibility = Visibility.Visible;
+
+        var (bg, fg) = kind switch
+        {
+            ProbeKind.Success => ("#1B3B2A", "#6EE7A8"),
+            ProbeKind.Error => ("#3B1F22", "#FCA5A5"),
+            _ => ("#26303B", "#9FB3C8")
+        };
+
+        ProbePanel.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString(bg));
+        ProbeText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(fg));
     }
 
     /// <summary>把当前表单收集成一个模型，校验通过返回它。</summary>
@@ -123,17 +152,17 @@ public partial class ImportModelsWindow : Window
 
         if (string.IsNullOrWhiteSpace(baseUrl))
         {
-            ProbeText.Text = "请填写模型地址";
+            ShowProbe("请先填写模型地址", ProbeKind.Error);
             return null;
         }
         if (string.IsNullOrWhiteSpace(key))
         {
-            ProbeText.Text = "请填写 Key";
+            ShowProbe("请先填写 API Key", ProbeKind.Error);
             return null;
         }
         if (string.IsNullOrWhiteSpace(model))
         {
-            ProbeText.Text = "请填写或选择模型名称";
+            ShowProbe("请先填写或选择模型名称", ProbeKind.Error);
             return null;
         }
 
@@ -172,7 +201,7 @@ public partial class ImportModelsWindow : Window
 
         _pending.Add(ep);
         RefreshPending();
-        ProbeText.Text = $"已加入待添加：{ep.DisplayLong}";
+        ShowProbe($"已加入待导入：{ep.DisplayLong}", ProbeKind.Success);
         NicknameBox.Text = string.Empty;
     }
 
@@ -181,6 +210,13 @@ public partial class ImportModelsWindow : Window
         // ListBox 绑的是 List，改动后要手动刷新
         PendingList.ItemsSource = null;
         PendingList.ItemsSource = _pending;
+
+        // 没内容时整个面板隐藏，别白占一大块地方
+        PendingPanel.Visibility = _pending.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        PendingTitle.Text = $"待导入（{_pending.Count} 个）";
+
+        // 有内容后，「完成」才叫「全部导入」
+        DoneButton.Content = _pending.Count > 0 ? "全部导入" : "完成";
     }
 
     private void ImportClick(object sender, RoutedEventArgs e)

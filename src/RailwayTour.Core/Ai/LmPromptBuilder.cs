@@ -1,7 +1,20 @@
 using System.Text;
+using System.Text.Json;
 using RailwayTour.Core.Models;
 
 namespace RailwayTour.Core.Ai;
+
+/// <summary>模型给出的一回合行动。</summary>
+public sealed class LmAiAction
+{
+    /// <summary>PlaceTiles 或 DrawTile。</summary>
+    public string Action { get; set; } = string.Empty;
+
+    /// <summary>要出的牌组（每项是一个合法牌组）。</summary>
+    public List<List<LmTile>> Groups { get; set; } = new();
+
+    public string Reasoning { get; set; } = string.Empty;
+}
 
 /// <summary>
 /// 拉密的提示词构造。
@@ -104,6 +117,99 @@ public static class LmPromptBuilder
     /// <summary>把一组牌渲染成文本。</summary>
     private static string RenderTiles(IEnumerable<LmTile> tiles) =>
         string.Join(" ", tiles.Select(t => t.Wild ? "[百搭]" : $"{t.Num}{LmTile.ColorText(t.Color)}"));
+
+    /// <summary>
+    /// 解析模型输出。
+    ///
+    /// 模型经常在 JSON 外面包一层 ```json ``` 或者说几句废话，
+    /// 所以先截取第一个 { 到最后一个 }。
+    /// 解析失败返回 null，调用方会退回本地算法 —— 绝不能因为
+    /// 模型抽风就让 Bot 卡死不出牌。
+    /// </summary>
+    public static LmAiAction? Parse(string? content)
+    {
+        if (string.IsNullOrWhiteSpace(content)) return null;
+
+        var text = content.Trim();
+
+        // 去掉 ```json 围栏
+        if (text.Contains("```"))
+        {
+            var start = text.IndexOf("```", StringComparison.Ordinal);
+            var end = text.LastIndexOf("```", StringComparison.Ordinal);
+            if (end > start + 3)
+                text = text[(start + 3)..end];
+            text = text.Trim();
+            if (text.StartsWith("json", StringComparison.OrdinalIgnoreCase))
+                text = text[4..].Trim();
+        }
+
+        var l = text.IndexOf('{');
+        var r = text.LastIndexOf('}');
+        if (l < 0 || r <= l) return null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(text[l..(r + 1)]);
+            var root = doc.RootElement;
+
+            var action = root.TryGetProperty("action", out var a) ? a.GetString() : null;
+            var reasoning = root.TryGetProperty("reasoning", out var rs) ? rs.GetString() : null;
+
+            if (string.IsNullOrWhiteSpace(action)) return null;
+
+            var result = new LmAiAction
+            {
+                Action = action.Trim(),
+                Reasoning = reasoning ?? string.Empty
+            };
+
+            // 解析 groups
+            if (root.TryGetProperty("groups", out var groups) && groups.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var g in groups.EnumerateArray())
+                {
+                    if (g.ValueKind != JsonValueKind.Array) continue;
+
+                    var tiles = new List<LmTile>();
+                    foreach (var t in g.EnumerateArray())
+                    {
+                        if (t.ValueKind != JsonValueKind.Object) continue;
+
+                        var wild = t.TryGetProperty("wild", out var w) && w.ValueKind == JsonValueKind.True;
+                        var num = t.TryGetProperty("num", out var n) && n.TryGetInt32(out var nv) ? nv : 0;
+                        var colorText = t.TryGetProperty("color", out var c) ? c.GetString() : null;
+
+                        tiles.Add(new LmTile
+                        {
+                            Num = wild ? 0 : num,
+                            Label = wild ? "🌝" : num.ToString(),
+                            Wild = wild,
+                            WildKind = wild ? LmWildKind.Normal : LmWildKind.None,
+                            Color = wild ? LmColor.Wild : ParseColor(colorText)
+                        });
+                    }
+
+                    if (tiles.Count > 0) result.Groups.Add(tiles);
+                }
+            }
+
+            return result;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static LmColor ParseColor(string? s) => (s ?? string.Empty).Trim().ToLowerInvariant() switch
+    {
+        "red" => LmColor.Red,
+        "black" => LmColor.Black,
+        "blue" => LmColor.Blue,
+        "orange" => LmColor.Orange,
+        _ => LmColor.Unknown
+    };
 
     /// <summary>判断一组牌是顺组还是群组。</summary>
     private static string ClassifyGroup(IReadOnlyList<LmTile> tiles)

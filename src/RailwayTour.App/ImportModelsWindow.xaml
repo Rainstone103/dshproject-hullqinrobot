@@ -2,126 +2,167 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="导入 API"
-        Icon="Assets/app.ico" Height="700" Width="600"
+        Icon="Assets/app.ico" Height="760" Width="640"
         Background="{DynamicResource BgBrush}"
         Foreground="{DynamicResource TextBrush}"
         WindowStartupLocation="CenterOwner" ResizeMode="CanResize">
-    <Grid Margin="20">
+    <Grid Margin="24,20,24,20">
         <Grid.RowDefinitions>
+            <!-- 顶部说明 -->
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
+            <!-- 滚动表单 -->
             <RowDefinition Height="*"/>
+            <!-- 底部按钮 -->
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- 模型类型 -->
-        <StackPanel Grid.Row="0" Margin="0,0,0,12">
-            <TextBlock Text="模型类型" FontWeight="SemiBold" Margin="0,0,0,6"/>
-            <StackPanel Orientation="Horizontal">
-                <RadioButton x:Name="MainstreamRadio" Content="主流模型" IsChecked="True"
-                             GroupName="Kind" Margin="0,0,18,0" Checked="KindChanged"/>
-                <RadioButton x:Name="CustomRadio" Content="非主流模型"
-                             GroupName="Kind" Checked="KindChanged"/>
+        <!-- ===== 顶部说明 ===== -->
+        <StackPanel Grid.Row="0" Margin="0,0,0,16">
+            <TextBlock Text="导入 API" FontSize="20" FontWeight="SemiBold"/>
+            <TextBlock Text="三步填完：选厂商 → 填 Key → 点「检测」拉取可用模型。检测成功后模型名称会自动填好。"
+                       Foreground="{DynamicResource MutedBrush}" FontSize="12"
+                       TextWrapping="Wrap" Margin="0,6,0,0"/>
+        </StackPanel>
+
+        <!-- ===== 表单（可滚动） ===== -->
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,4,0">
+            <StackPanel>
+
+                <!-- ========== 步骤 1：模型来源 ========== -->
+                <Border Background="{DynamicResource CardBrush}" CornerRadius="12" Padding="16" Margin="0,0,0,12">
+                    <StackPanel>
+                        <TextBlock Text="1  模型来源" FontWeight="SemiBold" Margin="0,0,0,10"/>
+
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                            <RadioButton x:Name="MainstreamRadio" Content="主流厂商" IsChecked="True"
+                                         GroupName="Kind" Margin="0,0,20,0" Checked="KindChanged"/>
+                            <RadioButton x:Name="CustomRadio" Content="自定义地址"
+                                         GroupName="Kind" Checked="KindChanged"/>
+                        </StackPanel>
+
+                        <ComboBox x:Name="ProviderCombo" Height="34" Visibility="Visible"
+                                  SelectionChanged="ProviderChanged"/>
+
+                        <TextBox x:Name="BaseUrlBox" Height="34" Visibility="Collapsed"
+                                 ToolTip="OpenAI 兼容地址，例如 https://api.example.com/v1"/>
+                        <TextBlock x:Name="BaseUrlHint" Text="填 OpenAI 兼容地址，通常以 /v1 结尾"
+                                   Foreground="{DynamicResource MutedBrush}" FontSize="11"
+                                   Margin="0,5,0,0" Visibility="Collapsed"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- ========== 步骤 2：Key ========== -->
+                <Border Background="{DynamicResource CardBrush}" CornerRadius="12" Padding="16" Margin="0,0,0,12">
+                    <StackPanel>
+                        <TextBlock Text="2  API Key" FontWeight="SemiBold" Margin="0,0,0,10"/>
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <PasswordBox x:Name="KeyBox" Grid.Column="0" Height="34"
+                                         ToolTip="Key 只保存在本机（DPAPI 加密），不会上传"/>
+                            <Button Grid.Column="1" Content="检测" Style="{StaticResource PillButton}"
+                                    Width="84" Height="34" Margin="10,0,0,0" Click="ProbeClick"/>
+                        </Grid>
+
+                        <!-- 检测结果：成功绿色、失败红色，一眼能分清 -->
+                        <Border x:Name="ProbePanel" Visibility="Collapsed" CornerRadius="8"
+                                Padding="10,8" Margin="0,10,0,0">
+                            <TextBlock x:Name="ProbeText" FontSize="12" TextWrapping="Wrap"/>
+                        </Border>
+                    </StackPanel>
+                </Border>
+
+                <!-- ========== 步骤 3：模型与参数 ========== -->
+                <Border Background="{DynamicResource CardBrush}" CornerRadius="12" Padding="16" Margin="0,0,0,12">
+                    <StackPanel>
+                        <TextBlock Text="3  模型与参数" FontWeight="SemiBold" Margin="0,0,0,10"/>
+
+                        <TextBlock Text="模型名称" Foreground="{DynamicResource MutedBrush}" FontSize="11"/>
+                        <ComboBox x:Name="ModelCombo" Height="34" IsEditable="True" Margin="0,4,0,2"/>
+                        <TextBlock Text="点「检测」会拉取该 Key 真实可用的模型；也可以直接手动输入"
+                                   Foreground="{DynamicResource MutedBrush}" FontSize="11" Margin="0,0,0,12"/>
+
+                        <TextBlock Text="思考强度" Foreground="{DynamicResource MutedBrush}" FontSize="11"/>
+                        <ComboBox x:Name="ThinkingCombo" Height="34" Margin="0,4,0,2"/>
+                        <TextBlock x:Name="ThinkingHint" Foreground="{DynamicResource MutedBrush}"
+                                   FontSize="11" TextWrapping="Wrap" Margin="0,0,0,12"/>
+
+                        <TextBlock Text="昵称（可选，留空则用模型名）"
+                                   Foreground="{DynamicResource MutedBrush}" FontSize="11"/>
+                        <TextBox x:Name="NicknameBox" Height="34" Margin="0,4,0,12"/>
+
+                        <TextBlock Text="单价（可选，每百万 token）"
+                                   Foreground="{DynamicResource MutedBrush}" FontSize="11"/>
+                        <Grid Margin="0,4,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+
+                            <!-- 表头：一眼看出哪个是输入价、哪个是输出价 -->
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="输入价"
+                                       Foreground="{DynamicResource MutedBrush}" FontSize="10" Margin="2,0,0,3"/>
+                            <TextBlock Grid.Row="0" Grid.Column="2" Text="输出价"
+                                       Foreground="{DynamicResource MutedBrush}" FontSize="10" Margin="2,0,0,3"/>
+
+                            <TextBox x:Name="PriceInBox" Grid.Row="1" Grid.Column="0" Height="34"
+                                     ToolTip="输入 token 的单价"/>
+                            <TextBlock Grid.Row="1" Grid.Column="1" Text="/" Margin="8,0" VerticalAlignment="Center"/>
+                            <TextBox x:Name="PriceOutBox" Grid.Row="1" Grid.Column="2" Height="34"
+                                     ToolTip="输出 token 的单价"/>
+                            <TextBlock x:Name="CurrencyText" Grid.Row="1" Grid.Column="3" Text="¥" Margin="8,0,0,0"
+                                       VerticalAlignment="Center"/>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- ========== 待添加列表（只在有内容时出现） ========== -->
+                <Border x:Name="PendingPanel" Background="{DynamicResource CardBrush}"
+                        CornerRadius="12" Padding="16" Margin="0,0,0,4"
+                        Visibility="Collapsed" MaxHeight="160">
+                    <StackPanel>
+                        <TextBlock x:Name="PendingTitle" Text="待添加" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                        <ListBox x:Name="PendingList" Background="Transparent"
+                                 Foreground="{DynamicResource TextBrush}" FontSize="12"
+                                 MaxHeight="110"/>
+                    </StackPanel>
+                </Border>
+
             </StackPanel>
-        </StackPanel>
+        </ScrollViewer>
 
-        <!-- 模型地址 -->
-        <StackPanel Grid.Row="1" Margin="0,0,0,12">
-            <TextBlock Text="模型地址" FontWeight="SemiBold" Margin="0,0,0,6"/>
-
-            <ComboBox x:Name="ProviderCombo" Height="32" Visibility="Visible"
-                      SelectionChanged="ProviderChanged"/>
-
-            <TextBox x:Name="BaseUrlBox" Height="32" Margin="0,6,0,0" Visibility="Collapsed"
-                     ToolTip="OpenAI 兼容地址，例如 https://api.example.com/v1"/>
-            <TextBlock x:Name="BaseUrlHint" Text="填写 OpenAI 兼容地址（以 /v1 结尾）"
-                       Foreground="{DynamicResource MutedBrush}" FontSize="11" Margin="0,4,0,0"
-                       Visibility="Collapsed"/>
-        </StackPanel>
-
-        <!-- Key -->
-        <StackPanel Grid.Row="2" Margin="0,0,0,12">
-            <TextBlock Text="Key" FontWeight="SemiBold" Margin="0,0,0,6"/>
+        <!-- ===== 底部按钮 ===== -->
+        <Border Grid.Row="2" Margin="0,16,0,0">
             <Grid>
                 <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <PasswordBox x:Name="KeyBox" Grid.Column="0" Height="32"/>
-                <Button Grid.Column="1" Content="检测" Style="{StaticResource PillButton}"
-                        Width="72" Height="32" Margin="8,0,0,0" Click="ProbeClick"/>
-            </Grid>
-            <TextBlock x:Name="ProbeText" Foreground="{DynamicResource MutedBrush}" FontSize="11"
-                       TextWrapping="Wrap" Margin="0,5,0,0" Text=""/>
-        </StackPanel>
 
-        <!-- 模型名称 -->
-        <StackPanel Grid.Row="3" Margin="0,0,0,12">
-            <TextBlock Text="模型名称" FontWeight="SemiBold" Margin="0,0,0,6"/>
-            <ComboBox x:Name="ModelCombo" Height="32" IsEditable="True"/>
-            <TextBlock Text="点上面的「检测」可以拉取该 Key 真实可用的模型"
-                       Foreground="{DynamicResource MutedBrush}" FontSize="11" Margin="0,4,0,0"/>
-        </StackPanel>
+                <!-- 左侧：取消 -->
+                <Button Grid.Column="0" Content="取消" Style="{StaticResource PillButton}"
+                        Width="88" Height="38" HorizontalAlignment="Left" Click="CancelClick"/>
 
-        <!-- 思考强度 -->
-        <StackPanel Grid.Row="4" Margin="0,0,0,12">
-            <TextBlock Text="思考强度" FontWeight="SemiBold" Margin="0,0,0,6"/>
-            <ComboBox x:Name="ThinkingCombo" Height="32"/>
-            <TextBlock x:Name="ThinkingHint" Foreground="{DynamicResource MutedBrush}" FontSize="11"
-                       TextWrapping="Wrap" Margin="0,4,0,0"/>
-        </StackPanel>
-
-        <!-- 昵称 + 单价 -->
-        <StackPanel Grid.Row="5" Margin="0,0,0,12">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="*"/>
-                </Grid.ColumnDefinitions>
-                <StackPanel Grid.Column="0" Margin="0,0,6,0">
-                    <TextBlock Text="昵称（可选）" Foreground="{DynamicResource MutedBrush}" FontSize="11"/>
-                    <TextBox x:Name="NicknameBox" Height="30" Margin="0,4,0,0"/>
-                </StackPanel>
-                <StackPanel Grid.Column="1" Margin="6,0,0,0">
-                    <TextBlock Text="输入/输出单价（每百万 token，可留空）"
-                               Foreground="{DynamicResource MutedBrush}" FontSize="11"/>
-                    <Grid Margin="0,4,0,0">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBox x:Name="PriceInBox" Grid.Column="0" Height="30"/>
-                        <TextBlock Grid.Column="1" Text="/" Margin="6,0" VerticalAlignment="Center"/>
-                        <TextBox x:Name="PriceOutBox" Grid.Column="2" Height="30"/>
-                        <TextBlock x:Name="CurrencyText" Grid.Column="3" Text="¥" Margin="6,0,0,0"
-                                   VerticalAlignment="Center"/>
-                    </Grid>
+                <!-- 右侧：添加（次要）+ 完成（主要） -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal">
+                    <Button Content="添加到列表" Style="{StaticResource PillButton}"
+                            Width="118" Height="38" Click="AddOneClick"
+                            ToolTip="把当前填好的模型放进待导入列表，可以连续添加多个"/>
+                    <Button x:Name="DoneButton" Content="完成" Style="{StaticResource PrimaryButton}"
+                            Width="100" Height="38" Margin="10,0,0,0" Click="ImportClick"
+                            ToolTip="把列表里的模型全部导入"/>
                 </StackPanel>
             </Grid>
-        </StackPanel>
-
-        <!-- 待导入列表 -->
-        <Border Grid.Row="6" Background="{DynamicResource CardBrush}" CornerRadius="12" Padding="10">
-            <DockPanel>
-                <TextBlock DockPanel.Dock="Top" Text="待添加" FontWeight="SemiBold" Margin="0,0,0,6"/>
-                <ListBox x:Name="PendingList" Background="Transparent" Foreground="{DynamicResource TextBrush}" FontSize="12"/>
-            </DockPanel>
         </Border>
-
-        <!-- 按钮 -->
-        <StackPanel Grid.Row="7" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
-            <Button Content="添加这个模型" Style="{StaticResource PillButton}" Width="130" Height="34"
-                    Click="AddOneClick"/>
-            <Button Content="取消" Style="{StaticResource PillButton}" Width="80" Height="34"
-                    Click="CancelClick"/>
-            <Button Content="全部导入" Style="{StaticResource PrimaryButton}" Width="110" Height="34"
-                    Click="ImportClick"/>
-        </StackPanel>
     </Grid>
 </Window>

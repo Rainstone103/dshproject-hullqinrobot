@@ -115,13 +115,31 @@ public static class LmScripts
           var lab = labels[i];
           if(txt(lab) !== want) continue;
           var inp = lab.querySelector('input.choice-input') || lab.querySelector('input[type=radio]');
-          if(!inp) continue;
-          if(inp.checked) return done(true, '人数已是 ' + want);
-          var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'checked').set;
-          setter.call(inp, true);
-          inp.dispatchEvent(new Event('click', { bubbles: true }));
-          inp.dispatchEvent(new Event('change', { bubbles: true }));
-          return done(true, '人数设为 ' + want);
+          if(!inp) return done(false, want + ' 没有 input');
+
+          // ⚠ 必须调 **input 自己的 click()**，不是 label。
+          //
+          // 实测这个页面（React 受控组件），只有 inp.click() 有效：
+          //   lab.click()            → 无效
+          //   realClick(lab)         → 无效
+          //   CDP 真实鼠标点 label    → 无效（命中内层 span）
+          //   inp.click()            → 有效
+          //
+          // 另外 label 的 for 指向 input，DOM 上 input 带着 checked="" 属性，
+          // 但 input.checked 是 false —— 属性是旧的，只能信 checked 属性值。
+          //
+          // 之前用「原生 setter 改 checked + 派发事件」后果很隐蔽：
+          // 页面文字显示「人数 2人」，真实 state 还是 4人，
+          // 4 人局只坐 2 个人 →「开始游戏」永远不可点 → 房主卡在大厅刷屏。
+          try { inp.click(); } catch(e) {}
+          var okNow = inp.checked;
+
+          if(!okNow){
+            realClick(inp);
+            okNow = inp.checked;
+          }
+
+          return done(!!okNow, okNow ? ('人数设为 ' + want) : ('点了 ' + want + ' 但状态没变'));
         }
         return done(false, '没找到人数选项 ' + want);
         """);
@@ -134,13 +152,17 @@ public static class LmScripts
           var lab = labels[i];
           if(txt(lab) !== want) continue;
           var inp = lab.querySelector('input.choice-input') || lab.querySelector('input[type=radio]');
-          if(!inp) continue;
-          if(inp.checked) return done(true, '版本已是 ' + want);
-          var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'checked').set;
-          setter.call(inp, true);
-          inp.dispatchEvent(new Event('click', { bubbles: true }));
-          inp.dispatchEvent(new Event('change', { bubbles: true }));
-          return done(true, '版本设为 ' + want);
+          if(!inp) return done(false, want + ' 没有 input');
+
+          // 同 ConfigurePlayers：只有 inp.click() 能让 React 真正改状态
+          try { inp.click(); } catch(e) {}
+          var okNow = inp.checked;
+          if(!okNow){
+            realClick(inp);
+            okNow = inp.checked;
+          }
+
+          return done(!!okNow, okNow ? ('版本设为 ' + want) : ('点了 ' + want + ' 但状态没变'));
         }
         return done(false, '没找到版本选项 ' + want);
         """);
@@ -149,6 +171,18 @@ public static class LmScripts
     public static string StartGame() => Wrap("""
         var b = btnExact('开始游戏');
         if(!b) return done(false, '没有「开始游戏」按钮');
+
+        // ⚠ 这个按钮「不可点」时 disabled 属性仍然是 false！
+        //
+        // 实测：人数够了但座位没排好时，按钮带
+        //   cursor-not-allowed  text-black/40  bg-gray-200
+        // 三个样式，但 disabled === false。
+        // 只看 disabled 会以为能点，于是无限重试「已点开始游戏」，
+        // 游戏却永远开不起来 —— 表现就是 Bot 卡在大厅里刷屏。
+        var cls = (b.className || '') + ' ' + (b.parentElement ? b.parentElement.className : '');
+        if(b.disabled || /cursor-not-allowed|pointer-events-none/.test(cls))
+            return done(false, '「开始游戏」当前不可点（座位或配置还没满足）');
+
         realClick(b);
         return done(true, '已点开始游戏');
         """);
