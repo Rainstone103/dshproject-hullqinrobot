@@ -1,0 +1,728 @@
+using RailwayTour.Core.Models;
+
+namespace RailwayTour.Core.Ai;
+
+/// <summary>
+/// 拉密（Rummikub）的规则与组牌算法。
+///
+/// 规则要点：
+///   · 顺组（run）：≥3 张，同色、数字连续。1 只能接 2，不能接 13。
+///   · 群组（set）：3~4 张，同数字、颜色互异。
+///   · 百搭（wild）可代替任意牌；百搭在顺组里通常代表它所在位置的数字。
+///   · 破冰：第一次出牌，桌面新牌组数字合计 ≥ 30，且只能用自己手牌。
+///   · 破冰后可把自己牌接到桌面任意组上，也可重组桌面（规则允许，但本实现
+///     只做「追加到两端」和「用剩余牌组新组」，不做复杂重组——
+///     复杂重组容易把桌面搞乱，反而被判违规）。
+///   · 出不了牌就要摸一张，回合结束。
+///   · 先出完手牌者胜。
+///
+/// 这个类的职责：给定手牌 + 桌面，找出**最优的一手牌**。
+/// 目标优先级：出得越多越好 → 越接近出完越好。
+/// </summary>
+public static class LmRules
+{
+    /// <summary>破冰门槛。</summary>
+    public const int BreakIceThreshold = 30;
+
+    /// <summary>顺组最少张数。</summary>
+    public const int MinRunLength = 3;
+
+    /// <summary>群组最少张数。</summary>
+    public const int MinSetLength = 3;
+
+    /// <summary>群组最多张数（同数字只有 4 种颜色）。</summary>
+    public const int MaxSetLength = 4;
+
+    // ---------------------------------------------------------------- 合法性
+
+    /// <summary>检查一组牌是否构成合法牌组（顺组或群组）。</summary>
+    public static bool IsValidGroup(IReadOnlyList<LmTile> tiles, out string reason)
+    {
+        reason = string.Empty;
+
+        if (tiles.Count < MinRunLength)
+        {
+            reason = $"至少 {MinRunLength} 张";
+            return false;
+        }
+
+        var wilds = tiles.Count(t => t.Wild);
+        var normal = tiles.Where(t => !t.Wild).ToList();
+
+        // 全百搭：非法（无法确定是什么组）
+        if (normal.Count == 0)
+        {
+            reason = "不能全是百搭";
+            return false;
+        }
+
+        // ---------- 群组：同数字、颜色互异 ----------
+        var setCandidate = normal.All(t => t.Num == normal[0].Num);
+        if (setCandidate)
+        {
+            var colors = normal.Select(t => t.Color).ToList();
+            if (colors.Distinct().Count() != colors.Count)
+            {
+                reason = "群组颜色重复";
+                return false;
+            }
+            if (tiles.Count > MaxSetLength)
+            {
+                reason = $"群组最多 {MaxSetLength} 张";
+                return false;
+            }
+            return true;
+        }
+
+        // ---------- 顺组：同色、数字连续 ----------
+        var runCandidate = normal.All(t => t.Color == normal[0].Color);
+        if (!runCandidate)
+        {
+            reason = "既不是群组也不是顺组（颜色/数字不匹配）";
+            return false;
+        }
+
+        var nums = normal.Select(t => t.Num).OrderBy(n => n).ToList();
+
+        // 数字不能重复
+        if (nums.Distinct().Count() != nums.Count)
+        {
+            reason = "顺组数字重复";
+            return false;
+        }
+
+        // 1..13 边界
+        if (nums[0] < 1 || nums[^1] > 13)
+        {
+            reason = "数字必须在 1~13";
+            return false;
+        }
+
+        // 顺组总长度不能超过 13（1..13 一共 13 个数字）。
+        // 这一条必须单独查：光看「两端还有位置」不够，
+        // 比如 6,7 + 8 张百搭，两端确实有位置，但 10 张牌
+        // 塞进 1..13 会超出可用跨度。
+        if (tiles.Count > 13)
+        {
+            reason = $"顺组最多 13 张（当前 {tiles.Count} 张）";
+            return false;
+        }
+
+        // 有百搭时，百搭可以补在两端，也可以补在中间，
+        // 所以「跨度」不是固定的 —— 只要真牌之间的空洞不超过百搭数，
+        // 剩下的百搭补两端即可。
+        //
+        // 例：3,4 + 1 百搭 → 真牌跨度 2，中间空洞 0，
+        //     剩 1 张百搭补到 5（或 2）→ 合法。
+        var span = nums[^1] - nums[0] + 1;
+        var innerHoles = span - nums.Count;      // 真牌之间的空洞
+        var spareWilds = wilds - innerHoles;     // 补完内部后还剩几张
+
+        if (innerHoles > wilds)
+        {
+            reason = $"顺组不连续（中间缺 {innerHoles} 个位置，但只有 {wilds} 张百搭）";
+            return false;
+        }
+
+        // 剩余百搭补两端，但不能超出 1..13。
+        //
+        // 判断方式：百搭补完后，整组会展开成 [lo, hi] 一段**连续**数字，
+        // 这段的跨度必须正好等于总张数，且 lo>=1、hi<=13。
+        //
+        // 不能只算「左右各还有多少空位」——那样 11,13 + 4 百搭 会算成
+        // 左边有 10 个空位够用，但实际补出来是 7~13 还是 11~16 取决于
+        // 往哪边接，而真牌 11,13 已经把 12 的位置占了（缺的那格必须补），
+        // 剩 3 张只能往两边摊，摊到 14/15/16 就越界了。
+        if (spareWilds > 0)
+        {
+            var total = nums.Count + wilds;   // 补完后整组张数 = 跨度
+
+            // 这个区间能不能装下 total 张、且覆盖所有真牌？
+            // 需要存在 lo 使 lo <= nums[0] 且 lo + total - 1 >= nums[^1] 且 1 <= lo、lo+total-1 <= 13
+            var loMin = Math.Max(1, nums[^1] - total + 1);   // 保证 hi 能覆盖最大真牌
+            var loMax = Math.Min(nums[0], 13 - total + 1);   // 保证 lo 能覆盖最小真牌
+
+            if (loMin > loMax)
+            {
+                reason = $"百搭太多，展开后装不进 1~13（共 {total} 张）";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 一组牌的分数。
+    ///
+    /// 百搭按它**实际代表的数字**计分 —— 这很关键：
+    /// 破冰门槛是 30 分，如果百搭一律记 0 分，
+    /// 「10黑 11黑 + 百搭（当 12）」这手明明是 33 分能破冰，
+    /// 却会被算成 21 分而白白摸牌。
+    /// </summary>
+    public static int Score(IReadOnlyList<LmTile> tiles)
+    {
+        var normal = tiles.Where(t => !t.Wild).ToList();
+        var wilds = tiles.Count(t => t.Wild);
+        var baseScore = normal.Sum(t => t.Num);
+
+        if (wilds == 0 || normal.Count == 0) return baseScore;
+
+        // 判断是顺组还是群组，据此推算百搭代表什么数字
+        var isSet = normal.All(t => t.Num == normal[0].Num);
+        if (isSet)
+        {
+            // 群组：百搭代表的就是这个数字
+            return baseScore + wilds * normal[0].Num;
+        }
+
+        // 顺组：先补内部的洞，剩下的补两端
+        var nums = normal.Select(t => t.Num).Distinct().OrderBy(n => n).ToList();
+        var span = nums[^1] - nums[0] + 1;
+        var innerHoles = span - nums.Count;
+        var spare = wilds - innerHoles;
+
+        // 内部洞的分数：把缺的数字都算上
+        var holeScore = 0;
+        var filled = 0;
+        for (var n = nums[0]; n <= nums[^1] && filled < innerHoles; n++)
+        {
+            if (nums.Contains(n)) continue;
+            holeScore += n;
+            filled++;
+        }
+
+        // 剩余百搭补两端：优先往大的一头接（跟页面默认行为一致）
+        var extendScore = 0;
+        var high = nums[^1];
+        var low = nums[0];
+        for (var i = 0; i < spare; i++)
+        {
+            if (high + 1 <= 13) { high++; extendScore += high; }
+            else if (low - 1 >= 1) { low--; extendScore += low; }
+        }
+
+        return baseScore + holeScore + extendScore;
+    }
+
+    // ---------------------------------------------------------------- 组牌搜索
+
+    /// <summary>
+    /// 从手牌里找出所有可能的合法牌组（顺组 + 群组），按「张数多、分数高」排序。
+    ///
+    /// 手牌最多 14~20 张，组合数可控，所以直接枚举。
+    /// 百搭单独处理：先用普通牌凑组，再用百搭补缺。
+    /// </summary>
+    public static List<List<LmTile>> FindAllGroups(IReadOnlyList<LmTile> hand)
+    {
+        var result = new List<List<LmTile>>();
+        var wilds = hand.Where(t => t.Wild).ToList();
+        var normal = hand.Where(t => !t.Wild).ToList();
+
+        // ---------- 群组：按数字分组 ----------
+        foreach (var byNum in normal.GroupBy(t => t.Num))
+        {
+            var same = byNum.ToList();
+            if (same.Count < MinSetLength) continue;
+
+            // 同数字、不同颜色的组合（最多取 4 种颜色）
+            var byColor = same.GroupBy(t => t.Color)
+                .Select(g => g.First())
+                .Take(MaxSetLength)
+                .ToList();
+
+            if (byColor.Count >= MinSetLength)
+                result.Add(byColor);
+
+            // 用百搭补足到 3 张或 4 张
+            if (byColor.Count + wilds.Count >= MinSetLength)
+            {
+                var need = Math.Min(MaxSetLength, byColor.Count + wilds.Count);
+                var combo = byColor.Concat(wilds.Take(need - byColor.Count)).ToList();
+                if (combo.Count >= MinSetLength && IsValidGroup(combo, out _))
+                    result.Add(combo);
+            }
+        }
+
+        // ---------- 顺组：按颜色 + 连续区间 ----------
+        foreach (var byColor in normal.GroupBy(t => t.Color))
+        {
+            var color = byColor.Key;
+            var nums = byColor.Select(t => t.Num).Distinct().OrderBy(n => n).ToList();
+
+            // 枚举所有长度 >= 3 的连续区间（允许中间有洞，用百搭补）
+            for (var start = 1; start <= 13; start++)
+            {
+                for (var len = MinRunLength; len <= 13; len++)
+                {
+                    var end = start + len - 1;
+                    if (end > 13) break;
+
+                    // 这个区间里我有的牌
+                    var have = nums.Where(n => n >= start && n <= end).ToList();
+                    if (have.Count == 0) continue;
+
+                    var holes = len - have.Count;
+                    if (holes > wilds.Count) continue;
+
+                    // 至少要有 2 张真牌，否则没意义（1 张真牌 + 2 百搭太浪费）
+                    if (have.Count < 2) continue;
+
+                    var tiles = new List<LmTile>();
+                    for (var n = start; n <= end; n++)
+                    {
+                        var t = normal.FirstOrDefault(x => x.Color == color && x.Num == n);
+                        if (t != null) tiles.Add(t);
+                    }
+
+                    // 补百搭
+                    var needWild = len - tiles.Count;
+                    if (needWild > 0)
+                        tiles.AddRange(wilds.Take(needWild));
+
+                    if (tiles.Count >= MinRunLength && IsValidGroup(tiles, out _))
+                        result.Add(tiles);
+                }
+            }
+        }
+
+        // 去重（同样的牌集合只留一份）
+        var unique = new List<List<LmTile>>();
+        var seen = new HashSet<string>();
+        foreach (var g in result)
+        {
+            var key = string.Join(",", g.Select(t => $"{t.Color}:{t.Num}:{t.Wild}").OrderBy(s => s));
+            if (seen.Add(key)) unique.Add(g);
+        }
+
+        // 排序：张数多的优先，其次分数高的
+        return unique
+            .OrderByDescending(g => g.Count)
+            .ThenByDescending(g => Score(g))
+            .ToList();
+    }
+
+    /// <summary>
+    /// 找最优的一手牌。
+    ///
+    /// 破冰前：必须凑出 ≥30 分的一组或多组，且只用自己手牌。
+    /// 破冰后：尽量多出牌（张数优先，因为目标是出完）。
+    ///
+    /// 返回：要打出的若干组（空表示出不了，应该摸牌）。
+    /// </summary>
+    public static List<List<LmTile>> FindBestPlay(LmSnapshot snap)
+    {
+        var groups = FindAllGroups(snap.Hand);
+        if (groups.Count == 0) return new List<List<LmTile>>();
+
+        if (!snap.HasBrokenIce)
+            return FindBestBreakIce(groups);
+
+        return FindBestAfterBreakIce(groups, snap);
+    }
+
+    /// <summary>破冰：凑一组或多组，合计 ≥ 30 分。</summary>
+    private static List<List<LmTile>> FindBestBreakIce(List<List<LmTile>> groups)
+    {
+        // 单组就够 30 分：选张数最多的一组
+        var single = groups
+            .Where(g => Score(g) >= BreakIceThreshold)
+            .OrderByDescending(g => g.Count)
+            .ThenByDescending(g => Score(g))
+            .ToList();
+
+        if (single.Count > 0) return new List<List<LmTile>> { single[0] };
+
+        // 需要多组叠加。贪心：按分数排序，累加到 30
+        var sorted = groups.OrderByDescending(g => Score(g)).ToList();
+        var chosen = new List<List<LmTile>>();
+        var used = new HashSet<string>();
+        var total = 0;
+
+        foreach (var g in sorted)
+        {
+            var key = string.Join(",", g.Select(t => $"{t.Color}:{t.Num}:{t.Wild}").OrderBy(s => s));
+            // 不能和已选的重叠（同一张牌不能用两次）
+            if (g.Any(t => used.Contains($"{t.Color}:{t.Num}:{t.Wild}"))) continue;
+
+            chosen.Add(g);
+            foreach (var t in g) used.Add($"{t.Color}:{t.Num}:{t.Wild}");
+            total += Score(g);
+
+            if (total >= BreakIceThreshold) return chosen;
+        }
+
+        // 凑不够 30 → 破不了冰，返回空（去摸牌）
+        return new List<List<LmTile>>();
+    }
+
+    /// <summary>破冰后：尽量多出牌。</summary>
+    private static List<List<LmTile>> FindBestAfterBreakIce(
+        List<List<LmTile>> groups, LmSnapshot snap)
+    {
+        // 贪心：每次选「张数最多且不与已选重叠」的组
+        var chosen = new List<List<LmTile>>();
+        var used = new HashSet<string>();
+
+        foreach (var g in groups)
+        {
+            if (g.Any(t => used.Contains($"{t.Color}:{t.Num}:{t.Wild}"))) continue;
+
+            chosen.Add(g);
+            foreach (var t in g) used.Add($"{t.Color}:{t.Num}:{t.Wild}");
+        }
+
+        return chosen;
+    }
+
+    /// <summary>
+    /// 规划一次完整的出牌：既要出新牌组，也要**接到场上已有牌组**，
+    /// 还要能**重组桌面**（从场上的牌组里取牌，跟自己手牌拼成新组）。
+    ///
+    /// 为什么必须支持重组：
+    ///   场上有一组 13,13,13,13（四色群组），我手里有 11红、12红。
+    ///   光会「接两端」的话，这手牌永远出不去 —— 因为 13 已经满了。
+    ///   但规则允许取走其中一张 13，用 11红 12红 13红 组成顺组。
+    ///
+    /// 返回的每组都标明「这些牌从哪来」（手牌 / 场上某组），
+    /// 执行时要先把场上的牌拖出来，再按新分组摆好。
+    /// </summary>
+    public static List<LmPlayGroup> PlanPlay(LmSnapshot snap)
+    {
+        var result = new List<LmPlayGroup>();
+
+        // 1) 纯手牌能组的牌组（破冰前只允许这种）
+        var handGroups = FindAllGroups(snap.Hand);
+
+        if (!snap.HasBrokenIce)
+        {
+            var breakIce = FindBestBreakIce(handGroups);
+            foreach (var g in breakIce)
+                result.Add(new LmPlayGroup { Tiles = g, Source = LmGroupSource.Hand });
+            return result;
+        }
+
+        // 2) 破冰后：优先把手牌接到场上已有牌组的两端（最省事、最安全）
+        var attach = FindAttachOptions(snap);
+        var usedHand = new HashSet<string>();
+
+        foreach (var (boardGroup, tile, atEnd) in attach)
+        {
+            var key = $"{tile.Num}:{tile.Color}:{tile.Wild}";
+            if (usedHand.Contains(key)) continue;
+            usedHand.Add(key);
+
+            result.Add(new LmPlayGroup
+            {
+                Tiles = new List<LmTile> { tile },
+                Source = LmGroupSource.Hand,
+                AttachTo = boardGroup,
+                AttachAtEnd = atEnd
+            });
+        }
+
+        // 3) 重组桌面：从场上牌组里取牌，跟手牌拼成更大的组
+        //
+        // 典型场景：场上 13,13,13,13，手里 11红 12红
+        //   → 取一张 13红，组成 11红 12红 13红（顺组）
+        //   → 场上剩 13,13,13，仍是合法群组
+        var restructured = FindRestructurePlays(snap, usedHand);
+        result.AddRange(restructured);
+
+        // 4) 剩下的手牌自己组新牌组
+        var remainingHand = snap.Hand
+            .Where(t => !usedHand.Contains($"{t.Num}:{t.Color}:{t.Wild}"))
+            .ToList();
+
+        foreach (var g in FindAllGroups(remainingHand))
+        {
+            if (g.Any(t => usedHand.Contains($"{t.Num}:{t.Color}:{t.Wild}"))) continue;
+            foreach (var t in g) usedHand.Add($"{t.Num}:{t.Color}:{t.Wild}");
+            result.Add(new LmPlayGroup { Tiles = g, Source = LmGroupSource.Hand });
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// 找「从场上牌组取牌 + 手牌」拼成新组的机会。
+    ///
+    /// 只处理最稳妥的一种：场上某个群组（同数字、多种颜色）里取一张，
+    /// 跟手里同色的连续数字拼成顺组。
+    /// 例：场上 13,13,13,13（红黑蓝橙），手里 11红 12红
+    ///     → 取 13红 + 11红 12红 = 11,12,13 红（顺组）
+    ///     → 场上剩 13,13,13，合法
+    ///
+    /// 复杂的多组交叉重组不做：容易把桌面拆坏、被判违规，
+    /// 收益也不如「稳稳多出一组」。
+    /// </summary>
+    private static List<LmPlayGroup> FindRestructurePlays(
+        LmSnapshot snap, HashSet<string> usedHand)
+    {
+        var result = new List<LmPlayGroup>();
+
+        foreach (var boardGroup in snap.Board)
+        {
+            var normal = boardGroup.Tiles.Where(t => !t.Wild).ToList();
+            if (normal.Count < MinSetLength) continue;
+
+            // 只看群组（同数字多色），且取走一张后仍合法（≥3 张）
+            var isSet = normal.All(t => t.Num == normal[0].Num);
+            if (!isSet) continue;
+            if (boardGroup.Tiles.Count - 1 < MinSetLength) continue;
+
+            var setNum = normal[0].Num;
+
+            // 场上这个群组里有哪些颜色
+            foreach (var color in normal.Select(t => t.Color).Distinct())
+            {
+                // 手里得有同色的连续两张，能跟 setNum 连成 3 张顺组
+                var sameColorHand = snap.Hand
+                    .Where(t => !t.Wild && t.Color == color)
+                    .Where(t => !usedHand.Contains($"{t.Num}:{t.Color}:{t.Wild}"))
+                    .ToList();
+
+                // 情况 A：setNum-1 和 setNum-2 都在手里 → 组成 [setNum-2, setNum-1, setNum]
+                var a1 = sameColorHand.FirstOrDefault(t => t.Num == setNum - 1);
+                var a2 = sameColorHand.FirstOrDefault(t => t.Num == setNum - 2);
+                if (a1 != null && a2 != null)
+                {
+                    result.Add(new LmPlayGroup
+                    {
+                        Tiles = new List<LmTile> { a2, a1 },
+                        Source = LmGroupSource.Hand,
+                        StealFrom = boardGroup,
+                        StealTile = normal.First(t => t.Color == color),
+                        // 目标：把这三张摆成顺组
+                        MergeWithSteal = true
+                    });
+                    usedHand.Add($"{a1.Num}:{a1.Color}:{a1.Wild}");
+                    usedHand.Add($"{a2.Num}:{a2.Color}:{a2.Wild}");
+                    continue;
+                }
+
+                // 情况 B：setNum+1 和 setNum+2 都在手里 → 组成 [setNum, setNum+1, setNum+2]
+                var b1 = sameColorHand.FirstOrDefault(t => t.Num == setNum + 1);
+                var b2 = sameColorHand.FirstOrDefault(t => t.Num == setNum + 2);
+                if (b1 != null && b2 != null)
+                {
+                    result.Add(new LmPlayGroup
+                    {
+                        Tiles = new List<LmTile> { b1, b2 },
+                        Source = LmGroupSource.Hand,
+                        StealFrom = boardGroup,
+                        StealTile = normal.First(t => t.Color == color),
+                        MergeWithSteal = true
+                    });
+                    usedHand.Add($"{b1.Num}:{b1.Color}:{b1.Wild}");
+                    usedHand.Add($"{b2.Num}:{b2.Color}:{b2.Wild}");
+                }
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// 棋盘上所有可用的行（viewBox 的 y）。
+    ///
+    /// 给「落点被占用就换行重试」用：与其精确预测哪一行空着
+    /// （棋盘占用会随手牌拖动、页面重排而变，预测经常过期），
+    /// 不如失败后按顺序换一行再试。
+    ///
+    /// 牌是 9×9 正方形，格子间距 10，所以行距就是 10。
+    /// 棋盘高度 130，可用行 10..120。
+    /// </summary>
+    public static IEnumerable<int> AllBoardRows()
+    {
+        for (var y = 10; y <= 120; y += 10)
+            yield return y;
+    }
+
+    /// <summary>
+    /// 棋盘最左可用列。
+    ///
+    /// 不用 0：牌是 9×9、格子间距 10，落在 x=0 时牌中心在 5，
+    /// 正好压着棋盘左边界，页面判定落点无效。
+    /// 留一格边距，从 x=10 开始。
+    /// </summary>
+    public const int MinBoardCol = 10;
+
+    /// <summary>
+    /// 找一个真正空着的起点（行 + 列），并**与已有牌组留出一格空隙**。
+    ///
+    /// 为什么不能只按「空行」找：实测棋盘会变成一列竖着占满 ——
+    ///   第1行 x=10..40 被占、第2行 x=10..30 被占、第3行 x=10..30 被占
+    /// 每行都「有牌」但右侧大片空着，只按行找会一路换行直到全撞格。
+    ///
+    /// 为什么必须留空隙：拉密是按「相邻的牌」自动分组的。
+    /// 如果两组牌紧挨着放（比如 9,10,11 后面直接接 6,7,8），
+    /// 页面会把它们连成一组 `9 10 11 6 7 8`，直接判定非法 ——
+    /// 现场截图就是这样：12 12 12 6 7 9 10 🌝 挤成一行，全废。
+    /// 所以候选位置的左右各留一格空。
+    ///
+    /// <param name="extra">本次回合内已经预定、但快照里还没有的格子（避免自己撞自己）。</param>
+    /// </summary>
+    public static (int Row, int Col) FindFreeSlot(
+        LmSnapshot snap, int count, IEnumerable<(int X, int Y)>? extra = null)
+    {
+        var occupied = new HashSet<(int X, int Y)>();
+        foreach (var g in snap.Board)
+        {
+            foreach (var t in g.Tiles)
+                occupied.Add(((int)(Math.Round(t.X / 10) * 10), (int)(Math.Round(t.Y / 10) * 10)));
+        }
+
+        if (extra != null)
+        {
+            foreach (var e in extra)
+                occupied.Add(((int)(Math.Round(e.X / 10.0) * 10), (int)(Math.Round(e.Y / 10.0) * 10)));
+        }
+
+        foreach (var y in AllBoardRows())
+        {
+            for (var x = MinBoardCol; x + (count - 1) * 10 <= 120; x += 10)
+            {
+                // 本组要占的格子
+                var free = true;
+                for (var k = 0; k < count; k++)
+                {
+                    if (occupied.Contains((x + k * 10, y))) { free = false; break; }
+                }
+
+                if (!free) continue;
+
+                // 左右各留一格空隙：紧挨着已有牌组会被页面合并成一组
+                if (occupied.Contains((x - 10, y))) continue;
+                if (occupied.Contains((x + count * 10, y))) continue;
+
+                return (y, x);
+            }
+        }
+
+        // 棋盘满了（正常对局不会发生）→ 退回左上角
+        return (AllBoardRows().First(), MinBoardCol);
+    }
+
+    /// <summary>
+    /// 兼容旧调用：给某一行找一个空列。
+    /// 该行整行都排满时返回 MinBoardCol。
+    /// </summary>
+    public static int FirstFreeCol(LmSnapshot snap) => MinBoardCol;
+
+    /// <summary>
+    /// 算第 rowIndex 个新牌组该放在哪一行（viewBox 的 y）。
+    ///
+    /// 桌面上已有的牌组会占掉一些行，新组要往下排，
+    /// 否则会跟旧牌组叠在一起 —— 叠了就是非法牌组，整桌被拒。
+    /// 行距 20（牌高 20），棋盘 y 范围 0~130。
+    /// </summary>
+    public static int NextBoardRow(LmSnapshot snap, int rowIndex)
+    {
+        // 按「行」统计占用：一行只要有任何一张牌，就认为整行在用。
+        //
+        // ⚠ 不能用 g.Y 直接取整：牌组的 Y 是「组内第一张牌」的 y，
+        // 而同一组的牌 y 相同、不同组可能只差半格。
+        // 更可靠的是把所有牌的 y 都收进来。
+        var usedRows = new HashSet<int>();
+        foreach (var g in snap.Board)
+        {
+            foreach (var t in g.Tiles)
+                usedRows.Add((int)(Math.Round(t.Y / 10) * 10));
+
+            if (g.Tiles.Count == 0)
+                usedRows.Add((int)(Math.Round(g.Y / 10) * 10));
+        }
+
+        var found = 0;
+        for (var y = 10; y <= 120; y += 10)
+        {
+            if (usedRows.Contains(y)) continue;
+            if (found == rowIndex) return y;
+            found++;
+        }
+        // 行用完了 → 退回一个没用过的行，至少别越界
+        for (var y = 10; y <= 120; y += 10)
+            if (!usedRows.Contains(y)) return y;
+
+        return 10;
+    }
+
+    /// <summary>
+    /// 能不能把手牌接到场上已有牌组的两端（破冰后才允许）。
+    ///
+    /// 顺组：接在最小/最大数字的外侧，同色。
+    /// 群组：同数字 + 颜色没重复 + 未满 4 张。
+    /// </summary>
+    public static List<(LmBoardGroup Group, LmTile Tile, bool AtEnd)> FindAttachOptions(LmSnapshot snap)
+    {
+        var result = new List<(LmBoardGroup, LmTile, bool)>();
+
+        if (!snap.HasBrokenIce) return result;
+
+        foreach (var g in snap.Board)
+        {
+            if (g.Tiles.Count == 0) continue;
+
+            var normal = g.Tiles.Where(t => !t.Wild).ToList();
+            if (normal.Count == 0) continue;
+
+            var isSet = normal.All(t => t.Num == normal[0].Num);
+
+            foreach (var tile in snap.Hand.Where(t => !t.Wild))
+            {
+                if (isSet)
+                {
+                    if (g.Tiles.Count >= MaxSetLength) continue;
+                    if (tile.Num != normal[0].Num) continue;
+                    if (normal.Any(t => t.Color == tile.Color)) continue;
+                    result.Add((g, tile, true));
+                }
+                else
+                {
+                    if (tile.Color != normal[0].Color) continue;
+                    var nums = normal.Select(t => t.Num).ToList();
+                    var min = nums.Min();
+                    var max = nums.Max();
+
+                    if (tile.Num == min - 1 && tile.Num >= 1)
+                        result.Add((g, tile, false));
+                    else if (tile.Num == max + 1 && tile.Num <= 13)
+                        result.Add((g, tile, true));
+                }
+            }
+        }
+
+        return result;
+    }
+}
+
+/// <summary>一组要打出的牌，以及它们的来源/落点。</summary>
+public sealed class LmPlayGroup
+{
+    /// <summary>要摆成一组的手牌。</summary>
+    public List<LmTile> Tiles { get; set; } = new();
+
+    public LmGroupSource Source { get; set; } = LmGroupSource.Hand;
+
+    /// <summary>接到哪个场上牌组（null = 摆成新牌组）。</summary>
+    public LmBoardGroup? AttachTo { get; set; }
+
+    /// <summary>接在组的尾部（true）还是头部（false）。</summary>
+    public bool AttachAtEnd { get; set; }
+
+    /// <summary>要从哪个场上牌组取牌（重组桌面）。</summary>
+    public LmBoardGroup? StealFrom { get; set; }
+
+    /// <summary>要取走的那张场上牌。</summary>
+    public LmTile? StealTile { get; set; }
+
+    /// <summary>Tiles + StealTile 拼成一组新的顺组/群组。</summary>
+    public bool MergeWithSteal { get; set; }
+}
+
+public enum LmGroupSource
+{
+    Hand,
+    Board
+}

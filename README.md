@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
 
 # ⚠️ 免责声明 · DISCLAIMER ⚠️
 
@@ -26,13 +26,13 @@
 # 桌游 AI 对局台
 
 <p>
-  <img alt="version" src="https://img.shields.io/badge/version-1.4.8-blue">
+  <img alt="version" src="https://img.shields.io/badge/version-1.4.9-blue">
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey">
   <img alt=".NET" src="https://img.shields.io/badge/.NET-8.0-purple">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-green">
 </p>
 
-**当前版本：v1.4.8**
+**当前版本：v1.4.9**
 
 ## 下载安装
 
@@ -46,7 +46,7 @@
 
 给 [hullqin 网页桌游](https://game.hullqin.cn) 加上「多个 AI 同桌对战」的 Windows 桌面客户端。
 
-支持 **铁路环游（美国版 / 欧洲版）**、**卡坦岛** 和 **牛头王**。每个 AI 是一个独立的浏览器实例（独立 UA、独立 Cookie），由大模型或内置本地算法驱动，在网页上真实点击操作，和真人玩家同房对局。
+支持 **铁路环游（美国版 / 欧洲版）**、**卡坦岛**、**牛头王**、**截码战** 和 **拉密**。每个 AI 是一个独立的浏览器实例（独立 UA、独立 Cookie），由大模型或内置本地算法驱动，在网页上真实点击操作，和真人玩家同房对局。
 
 纯 AI 对局也能跑（AI 斗蛐蛐）；玩家可以从其他设备进同一房间，也可以不参与。
 
@@ -58,6 +58,8 @@
 | 铁路环游 · 欧洲 | `/tlhyoz` | 2–5 | 欧洲地图与规则 |
 | 卡坦岛 | `/ktd` | 2–8 | 采资源、修村庄城市道路 |
 | 牛头王 | `/ntw` | 2–16 | 暗选出牌接龙，吃牛头最少者胜 |
+| 截码战 | `/jmz` | 4–8 | 红蓝分队猜密码，必须用大模型 |
+| 拉密 | `/lm` | 2–4 | 经典版 / 豪华版（8 百搭），拖拽摆牌 |
 
 ## 特性
 
@@ -80,7 +82,7 @@
 
 ## 版本与发布
 
-当前版本 **v1.4.8**，版本号统一在 [`Directory.Build.props`](Directory.Build.props) 里维护，改一处即可。
+当前版本 **v1.4.9**，版本号统一在 [`Directory.Build.props`](Directory.Build.props) 里维护，改一处即可。
 
 发布节奏：**每积累 5 个版本发一次 Release**（例如 v1.4.8 → v1.5.2 时打包一次）。
 中间的版本只提交代码，不单独发二进制，避免 Releases 页刷屏。

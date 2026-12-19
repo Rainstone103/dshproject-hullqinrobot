@@ -310,6 +310,9 @@ public partial class MainWindow : Window
                 {
                     GameKind.RailwayEu => "eu",
                     GameKind.Catan => "ktd",
+                    GameKind.Nimmt => "ntw",
+                    GameKind.Jmz => "jmz",
+                    GameKind.Lm => "lm",
                     _ => "us"
                 };
             }
@@ -462,6 +465,29 @@ public partial class MainWindow : Window
             return;
         }
 
+        // 有些游戏必须用大模型（比如截码战：要给「队友能懂、对手不能懂」的线索，
+        // 本地算法只能给出废线索，等于送分）。这里提前拦住，
+        // 而不是等开局后日志里刷「需要大模型」。
+        if (_profile.RequiresLlm)
+        {
+            var bad = _settings.ModelPool
+                .Where(m => LocalBrain.IsLocal(m))
+                .Select(m => m.DisplayLong)
+                .ToList();
+
+            // 只要池子里还有可用的在线模型就不拦（用户可能给不同 AI 配了不同模型）
+            var hasOnline = _settings.ModelPool.Any(m => !LocalBrain.IsLocal(m));
+            if (!hasOnline)
+            {
+                Log($"⚠「{_profile.DisplayName}」需要大模型：{_profile.Note}");
+                Log("请到「设置」添加一个在线模型（DeepSeek 等），再回来开始。");
+                return;
+            }
+
+            if (bad.Count > 0)
+                Log($"[提示]「{_profile.DisplayName}」用本地算法无法有效对局，已自动避开这些模型：{string.Join("、", bad)}");
+        }
+
         // 房间号只能是字母数字、最多 8 位；中文和符号会 404
         var room = GameProfile.SanitizeRoomId(RoomIdBox.Text);
         if (room.Length == 0)
@@ -514,11 +540,44 @@ public partial class MainWindow : Window
     private async Task CreateHostAndViewAsync(BrowserSlot slot, string room, bool showWindow)
     {
         // 离屏宿主必须「可见」，否则 Chromium 会节流渲染与定时器
+        // 拉密需要高窗口：棋盘 SVG 铺满宽度时约 790 CSS px 高，
+        // 加手牌区要 900+ CSS px，否则手牌落到视口外，
+        // CDP 的鼠标事件被丢弃，拖拽全部落空。
+        //
+        // ⚠ 这里的换算踩过两个坑：
+        //  1. WPF 的 Width/Height 是 DIP，不是 CSS 像素；
+        //  2. WPF 的 SystemParameters.WorkArea 也按系统缩放算过，
+        //     和 WebView2 里的 CSS 像素不是一回事
+        //     （实测：WPF 报工作区 1920x1032、缩放 1.00，
+        //      但 WebView 里 innerHeight 只有 668、dpr=1.17）。
+        // 所以不能只信 WPF 的数值，窗口要尽量开大，让页面自己有足够空间。
+        var work = SystemParameters.WorkArea;
+
+        // 屏幕物理像素（不经过 DIP 换算），用它判断「最多能开多大」
+        double screenW = 1920, screenH = 1080;
+        try
+        {
+            var src = PresentationSource.FromVisual(this);
+            if (src?.CompositionTarget != null)
+            {
+                var m = src.CompositionTarget.TransformToDevice;
+                screenW = SystemParameters.PrimaryScreenWidth * m.M11;
+                screenH = SystemParameters.PrimaryScreenHeight * m.M22;
+            }
+        }
+        catch { }
+
+        // 直接开到屏幕的 92%，给任务栏和边框留余量
+        var hostWidth = Math.Max(900, screenW * 0.92);
+        var hostHeight = Math.Max(700, screenH * 0.92);
+
+        Log($"[窗口] 屏幕 {screenW:0}x{screenH:0} px, 工作区 {work.Width:0}x{work.Height:0} DIP → 宿主 {hostWidth:0}x{hostHeight:0}");
+
         var host = new Window
         {
             Title = "RailwayTourHost-" + slot.DisplayName,
-            Width = 1100,
-            Height = 820,
+            Width = hostWidth,
+            Height = hostHeight,
             Left = -6000,
             Top = -6000,
             ShowInTaskbar = false,
@@ -540,6 +599,11 @@ public partial class MainWindow : Window
 
         // 等页面真正加载完（首帧 + WebSocket 连接 + 渲染）
         await WaitForLoadedAsync(slot.Browser, TimeSpan.FromSeconds(20));
+
+        // 注意：不要用 Emulation.setDeviceMetricsOverride 撑视口。
+        // 它和 WebView2 的输入注入会打架 —— 实测拖拽时事件坐标
+        // 会在两个位置之间乱跳（442,861 → 743,904），牌怎么都拖不动。
+        // 视口不够高就老老实实把宿主窗口开大（见 CreateHostAndViewAsync）。
     }
 
     /// <summary>轮询直到页面可探测（不是 Unknown / 空白）。</summary>
@@ -567,12 +631,24 @@ public partial class MainWindow : Window
             return;
         }
 
+        // 窗口高度直接决定 WebView 的 CSS 视口高度。
+        //
+        // 拉密整页要 900+ CSS px 才装得下（棋盘 SVG 约 790 + 手牌区）：
+        //   · 视口 668 高 → 手牌在 y≈861，落到视口外，滚动后棋盘又跑到上方，
+        //     拖拽起点/终点总有一头在视口外 → 鼠标事件被丢弃 → 拖不动
+        //   · 视口 908 高 → 手牌 y≈669、棋盘整块可见，拖拽正常（实测通过）
+        //
+        // 所以这里按工作区高度开满，不要写死小尺寸。
+        var workArea = SystemParameters.WorkArea;
+        var viewW = Math.Min(1200, Math.Max(900, workArea.Width - 40));
+        var viewH = Math.Max(760, workArea.Height - 20);
+
         var grid = new Grid();
         var win = new Window
         {
             Title = $"{slot.DisplayName} — {(slot.IsAi ? "AI（只读）" : "玩家（可操作）")}",
-            Width = 1100,
-            Height = 820,
+            Width = viewW,
+            Height = viewH,
             Content = grid,
             Background = new SolidColorBrush(Color.FromRgb(0x28, 0x32, 0x46))
         };
@@ -772,14 +848,22 @@ public partial class MainWindow : Window
         var models = _settings.ModelPool;
         if (models.Count == 0) return null;
 
+        // 需要大模型的游戏（截码战）直接跳过本地算法：
+        // 给本地算法只会得到废线索，等于送分。
+        var pool = _profile.RequiresLlm
+            ? models.Where(m => !LocalBrain.IsLocal(m)).ToList()
+            : models;
+
+        if (pool.Count == 0) return models[0];   // 没有在线模型时只能退回（上层会拦）
+
         // 1. 用户在下拉框里明确选的模型
         var preferred = PlayerModelCombo.SelectedItem as ApiEndpoint
-                        ?? models.FirstOrDefault(m => m.Id == _settings.PlayerModelId);
-        if (preferred != null) return preferred;
+                        ?? pool.FirstOrDefault(m => m.Id == _settings.PlayerModelId);
+        if (preferred != null && pool.Contains(preferred)) return preferred;
 
         // 2. 没人用过的最优先
         var used = _slots.Select(s => s.SelectedModel?.Id).Where(id => id != null).ToHashSet();
-        return models.FirstOrDefault(m => !used.Contains(m.Id)) ?? models[_slots.Count % models.Count];
+        return pool.FirstOrDefault(m => !used.Contains(m.Id)) ?? pool[_slots.Count % pool.Count];
     }
 
     /// <summary>窗口内换模型（只在开局前可用）。</summary>
@@ -1219,6 +1303,59 @@ public partial class MainWindow : Window
                 ledger,
                 OnUsage,
                 capture: ct => slot.Browser.CapturePngAsync(ct));
+        }
+
+        // ---------- 截码战：语言联想游戏，必须用大模型 ----------
+        if (_profile.Kind == GameKind.Jmz)
+        {
+            var jmzOptions = new JmzBotOptions
+            {
+                RoomId = RoomIdBox.Text.Trim(),
+                Model = model,
+                Nickname = nickname,
+                ActionDelayMs = _settings.ActionDelayMs,
+                PollIntervalMs = _settings.PollIntervalMs,
+                ReplayDirectory = dir,
+                ActorKind = kind,
+                PlayerCount = PlayerCountCombo.SelectedItem is int jpc ? jpc : 0
+            };
+
+            return new JmzBot(
+                jmzOptions,
+                (script, ct) => slot.Browser.ExecuteAsync(script, ct),
+                LogAsync,
+                ai: new AiClient(ledger) { OnUsage = OnUsage },
+                ledger,
+                OnUsage,
+                capture: ct => slot.Browser.CapturePngAsync(ct));
+        }
+
+        // ---------- 拉密：纯逻辑游戏，本地规则引擎就能算 ----------
+        if (_profile.Kind == GameKind.Lm)
+        {
+            var lmOptions = new LmBotOptions
+            {
+                RoomId = RoomIdBox.Text.Trim(),
+                Model = model,
+                Nickname = nickname,
+                ActionDelayMs = _settings.ActionDelayMs,
+                PollIntervalMs = _settings.PollIntervalMs,
+                ReplayDirectory = dir,
+                ActorKind = kind,
+                PlayerCount = PlayerCountCombo.SelectedItem is int lpc ? lpc : 0,
+                DeckMode = DeckCombo.SelectedItem as string
+            };
+
+            return new LmBot(
+                lmOptions,
+                (script, ct) => slot.Browser.ExecuteAsync(script, ct),
+                LogAsync,
+                ai: new AiClient(ledger) { OnUsage = OnUsage },
+                ledger,
+                OnUsage,
+                capture: ct => slot.Browser.CapturePngAsync(ct),
+                // 拉密的牌是 SVG，而且必须「拖拽」才能出牌（点击无效）
+                dragAt: (sx, sy, dx, dy, ct) => slot.Browser.DragAtAsync(sx, sy, dx, dy, ct));
         }
 
         // ---------- 铁路环游 ----------

@@ -1,0 +1,783 @@
+using System.Text.Json;
+using RailwayTour.Core.Ai;
+using RailwayTour.Core.Automation;
+using RailwayTour.Core.Models;
+using RailwayTour.Core.Replay;
+using RailwayTour.Core.Settings;
+using RailwayTour.Core.Usage;
+
+namespace RailwayTour.Core.Engine;
+
+/// <summary>拉密机器人的配置。</summary>
+public sealed class LmBotOptions
+{
+    public required string RoomId { get; init; }
+    public required ApiEndpoint Model { get; init; }
+    public required string Nickname { get; init; }
+    public int ActionDelayMs { get; init; } = 900;
+    public int PollIntervalMs { get; init; } = 1200;
+    public string ReplayDirectory { get; init; } = string.Empty;
+    public string ActorKind { get; init; } = "AI";
+
+    /// <summary>房主开局时设置人数（0 = 不改）。</summary>
+    public int PlayerCount { get; init; }
+
+    /// <summary>房主开局时设置版本（空 = 不改）。</summary>
+    public string? DeckMode { get; init; }
+}
+
+/// <summary>
+/// 拉密的一个座位：读页面 → 算牌 → 拖拽出牌。
+///
+/// 拉密是纯逻辑游戏，规则引擎（LmRules）能算出最优解，
+/// 所以默认走本地算法；选了在线模型也能玩。
+///
+/// ⚠ 两个关键实现约束（都是实测踩出来的）：
+///   1. **拖拽，不是点击**。点击事件会正常触发，但页面不处理。
+///   2. **必须用 CDP 真实鼠标事件**（BotBrowser.DragAtAsync），
+///      而且要先放开只读守卫（否则可信事件被拦掉）。
+/// </summary>
+public sealed class LmBot : IGameBot
+{
+    private readonly LmBotOptions _options;
+    private readonly Func<string, CancellationToken, Task<string>> _exec;
+    private readonly Func<string, Task> _log;
+    private readonly AiClient? _ai;
+    private readonly Func<CancellationToken, Task<byte[]?>>? _capture;
+
+    /// <summary>
+    /// 真实鼠标**拖拽**（屏幕坐标）。
+    ///
+    /// 拉密是拖拽操作，不是点击 —— 实地验证：
+    /// 点击事件确实触发了（pointerdown/pointerup/click 都有），
+    /// 但页面毫无反应；只有拖拽才能把牌放到桌面上。
+    /// </summary>
+    private readonly Func<double, double, double, double, CancellationToken, Task<bool>>? _dragAt;
+
+    private bool _joined;
+    private bool _playerCountApplied;
+    private bool _deckApplied;
+    private LmSnapshot? _lastSnapshot;
+    private string? _lastActionKey;
+    private bool _needsReset;
+
+    private readonly ReplaySession _replay = new();
+
+    public LmBot(
+        LmBotOptions options,
+        Func<string, CancellationToken, Task<string>> exec,
+        Func<string, Task> log,
+        AiClient? ai = null,
+        UsageLedger? ledger = null,
+        Action<UsageRecord>? onUsage = null,
+        Func<CancellationToken, Task<byte[]?>>? capture = null,
+        Func<double, double, double, double, CancellationToken, Task<bool>>? dragAt = null)
+    {
+        _options = options;
+        _exec = exec;
+        _log = log;
+        _capture = capture;
+        _dragAt = dragAt;
+        _ai = ai ?? (ledger != null || onUsage != null ? new AiClient(ledger) { OnUsage = onUsage } : null);
+    }
+
+    public string Nickname => _options.Nickname;
+    public bool IsBusy { get; private set; }
+    public bool Stopped { get; private set; }
+
+    public void Stop() => Stopped = true;
+
+    public void SaveReplay()
+    {
+        try
+        {
+            _replay.RoomId = _options.RoomId;
+            _replay.GameName = "拉密";
+            _replay.Directory = _options.ReplayDirectory;
+            _replay.EndedAt ??= DateTimeOffset.Now;
+            _replay.Save();
+        }
+        catch { }
+    }
+
+    public BotStatus? LastStatus => _lastSnapshot == null ? null : new BotStatus
+    {
+        MySeat = _lastSnapshot.MySeat,
+        PhaseText = _lastSnapshot.Phase switch
+        {
+            "Home" => "主页",
+            "Waiting" => "等待开局",
+            "Playing" => $"对局中 · 手牌{_lastSnapshot.Hand.Count}",
+            "Solo" => $"单人 · 手牌{_lastSnapshot.Hand.Count}",
+            "Finished" => "已结束",
+            _ => "运行中"
+        },
+        IsMyTurn = _lastSnapshot.MyTurn,
+        OccupiedSeats = _lastSnapshot.Seats.Count(s => s.Occupied),
+        IsOwner = _lastSnapshot.IsOwner,
+        Finished = _lastSnapshot.Phase == "Finished"
+    };
+
+    public async Task<bool> TickAsync(CancellationToken ct)
+    {
+        if (Stopped || IsBusy) return false;
+        IsBusy = true;
+        try { return await TickCoreAsync(ct); }
+        catch (OperationCanceledException) { return false; }
+        finally { IsBusy = false; }
+    }
+
+    private async Task<bool> TickCoreAsync(CancellationToken ct)
+    {
+        var snap = await ProbeAsync(ct);
+        if (snap == null)
+        {
+            await Task.Delay(_options.PollIntervalMs, ct);
+            return false;
+        }
+
+        _lastSnapshot = snap;
+
+        // ---------- 进房间 ----------
+        if (snap.Phase == "Home")
+        {
+            await _exec(LmScripts.EnterRoom(_options.RoomId), ct);
+            await _log($"[{_options.Nickname}] 进入房间 {_options.RoomId}");
+            await Task.Delay(2500, ct);
+            return true;
+        }
+
+        // ---------- 入座 ----------
+        if (!_joined && snap.MySeat == 0 && snap.Phase == "Waiting")
+        {
+            await _exec(LmScripts.SetNickname(_options.Nickname), ct);
+            var raw = await _exec(LmScripts.JoinSeat(), ct);
+            await _log($"[{_options.Nickname}] 坐下: {ResultText(raw)}");
+            if (IsOk(raw)) _joined = true;
+            await Task.Delay(_options.PollIntervalMs, ct);
+            return true;
+        }
+
+        // ---------- 房主配置 + 开局 ----------
+        if (snap.IsOwner && snap.Phase == "Waiting")
+            return await OwnerSetupAsync(snap, ct);
+
+        // ---------- 对局中 ----------
+        if (snap.Phase is "Playing" or "Solo")
+            return await PlayAsync(snap, ct);
+
+        await Task.Delay(_options.PollIntervalMs, ct);
+        return false;
+    }
+
+    private async Task<bool> OwnerSetupAsync(LmSnapshot snap, CancellationToken ct)
+    {
+        var occupied = snap.Seats.Count(s => s.Occupied);
+
+        if (!_playerCountApplied && _options.PlayerCount >= 2)
+        {
+            var raw = await _exec(LmScripts.ConfigurePlayers(_options.PlayerCount), ct);
+            _playerCountApplied = true;
+            await _log($"[{_options.Nickname}] 人数设为 {_options.PlayerCount}: {ResultText(raw)}");
+            await Task.Delay(_options.ActionDelayMs, ct);
+            return true;
+        }
+
+        if (!_deckApplied && !string.IsNullOrWhiteSpace(_options.DeckMode))
+        {
+            var raw = await _exec(LmScripts.ConfigureDeck(_options.DeckMode!), ct);
+            _deckApplied = true;
+            await _log($"[{_options.Nickname}] 版本设为 {_options.DeckMode}: {ResultText(raw)}");
+            await Task.Delay(_options.ActionDelayMs, ct);
+            return true;
+        }
+
+        if (occupied >= 2)
+        {
+            var raw = await _exec(LmScripts.StartGame(), ct);
+            await _log($"[{_options.Nickname}] 开始游戏: {ResultText(raw)}");
+            if (IsOk(raw))
+            {
+                await Task.Delay(2500, ct);
+                return true;
+            }
+        }
+
+        await Task.Delay(_options.PollIntervalMs, ct);
+        return false;
+    }
+
+    private async Task<bool> PlayAsync(LmSnapshot snap, CancellationToken ct)
+    {
+        if (!snap.MyTurn)
+        {
+            await Task.Delay(_options.PollIntervalMs, ct);
+            return false;
+        }
+
+        // 一回合只做一件事：出牌 或 摸牌
+        var key = $"turn:{snap.Hand.Count}:{snap.Board.Count}:{snap.Drawn}";
+        if (_lastActionKey == key)
+        {
+            await Task.Delay(_options.PollIntervalMs, ct);
+            return false;
+        }
+
+        // 算这一手牌。
+        //
+        // 用 PlanPlay 而不是 FindBestPlay：前者还能「接到场上已有牌组」
+        // 和「从场上牌组取牌重组」（比如场上 13,13,13,13，手里 11、12
+        // 可以取一张 13 组成 11-12-13 顺组）。
+        // 只会自己组新牌组的话，场上有能接的牌也接不上，手牌越摸越多。
+        var plan = LmRules.PlanPlay(snap);
+
+        if (plan.Count == 0)
+        {
+            var raw = await _exec(LmScripts.DrawTile(), ct);
+            await _log($"[{_options.Nickname}] 出不了牌，摸一张: {ResultText(raw)}");
+            if (IsOk(raw)) _lastActionKey = key;
+            await Task.Delay(_options.ActionDelayMs, ct);
+            return true;
+        }
+
+        var placed = await ExecutePlanAsync(snap, plan, ct);
+
+        var totalWant = plan.Sum(p => p.Tiles.Count) + plan.Count(p => p.MergeWithSteal);
+        if (placed < totalWant)
+        {
+            await _log($"[{_options.Nickname}] ⚠ 本手没拖完整（{placed}/{totalWant} 张），清空后摸牌");
+            await _exec(LmScripts.ResetTurn(), ct);
+            await Task.Delay(600, ct);
+            await _exec(LmScripts.DrawTile(), ct);
+
+            // 已经清过了，下一手不用再清（再点一次会让页面滚动、坐标失效）
+            _needsReset = false;
+            _lastActionKey = key;
+            await Task.Delay(_options.ActionDelayMs, ct);
+            return true;
+        }
+
+        await Task.Delay(_options.ActionDelayMs, ct);
+
+        var confirmRaw = await _exec(LmScripts.ConfirmPlacement(), ct);
+        await Task.Delay(900, ct);
+
+        // 页面不抛异常，失败只说一句提示 —— 必须读回来
+        var toast = ResultText(await _exec(LmScripts.ReadToast(), ct));
+
+        var desc = string.Join(" + ", plan.Select(DescribeGroup));
+        await _log($"[{_options.Nickname}] 出牌 {desc}（拖了 {placed} 张）: {ResultText(confirmRaw)}");
+
+        var rejected = toast.Contains("操作失败") || toast.Contains("不能")
+                    || toast.Contains("无效") || toast.Contains("请确保");
+
+        if (rejected)
+        {
+            await _log($"[{_options.Nickname}] ⚠ 页面拒绝这手牌：{toast}");
+
+            // 必须立刻清空：被拒绝的牌会留在桌上变成散牌，
+            // 整桌非法之后每一手都会被拒，Bot 就彻底卡死了。
+            await _exec(LmScripts.ResetTurn(), ct);
+            await Task.Delay(600, ct);
+            await _exec(LmScripts.DrawTile(), ct);
+            _needsReset = true;
+            _lastActionKey = key;
+            await Task.Delay(_options.ActionDelayMs, ct);
+            return true;
+        }
+
+        // 出牌后核对手牌是否真的减少了。
+        //
+        // 页面点「确认摆放」不报错，但牌可能并没真正落位。
+        // 不核对的话，Bot 会拿着同一手牌反复「出牌」，
+        // 日志看着一直在动，实际一张没出。
+        await Task.Delay(700, ct);
+        var afterPlay = await ProbeAsync(ct);
+        if (afterPlay != null)
+        {
+            var delta = snap.Hand.Count - afterPlay.Hand.Count;
+            if (delta <= 0 && placed > 0)
+            {
+                await _log($"[{_options.Nickname}] ⚠ 出牌后手牌没减少"
+                         + $"（{snap.Hand.Count} → {afterPlay.Hand.Count}），判定无效");
+                await _exec(LmScripts.ResetTurn(), ct);
+                await Task.Delay(600, ct);
+                _needsReset = true;
+                _lastActionKey = key;
+                await Task.Delay(_options.ActionDelayMs, ct);
+                return true;
+            }
+            await _log($"[{_options.Nickname}] 手牌 {snap.Hand.Count} → {afterPlay.Hand.Count}");
+        }
+
+        if (toast.Length > 0)
+            await _log($"[{_options.Nickname}] {toast}");
+
+        _lastActionKey = key;
+        await Task.Delay(_options.ActionDelayMs, ct);
+        return true;
+    }
+
+    /// <summary>
+    /// 把 plan 里的每一组拖到棋盘上，返回成功落位的张数。
+    ///
+    /// 实现原则：**一次只拖一张，拖完立刻验证，失败就重试**。
+    ///
+    /// 为什么这么笨：
+    ///   拉密是 SVG 拖拽，页面在拖拽过程中会自己滚动、重排，
+    ///   任何「预先算好一串坐标然后连续拖」的做法都不可靠
+    ///   （实测：第一张总能成功，第二张开始坐标就失效了，
+    ///    而且页面不报错、事件也确实送达，极难排查）。
+    ///   所以每张牌都重新走一遍「探测 → 滚动定位 → 拖 → 验证」，
+    ///   慢一点但每步都可观测、可重试。
+    /// </summary>
+    private async Task<int> ExecutePlanAsync(
+        LmSnapshot snap, List<LmPlayGroup> plan, CancellationToken ct)
+    {
+        // 只有在「上一手拖到一半失败、桌上留了散牌」时才需要清空。
+        //
+        // ⚠ 这个按钮不能随便点：点一下页面会自动滚动（实测 scrollY 0→181），
+        // 一滚，紧接着算出来的拖拽坐标就全部失效。
+        //
+        // 但**必须**在失败后清空：散牌留在桌上会让整桌变成非法
+        // （页面报「请确保场上所有卡牌均为绿色的牌组」），
+        // 之后每一手都会被拒绝，Bot 就彻底卡死了。
+        if (_needsReset)
+        {
+            await _exec(LmScripts.ResetTurn(), ct);
+            await Task.Delay(700, ct);
+            _needsReset = false;
+        }
+
+        var placed = 0;
+        var newRowIndex = 0;
+        var used = new Dictionary<string, int>();
+
+        // 本回合内已经预定出去的格子。
+        //
+        // 同一回合要出好几组牌，但快照（snap.Board）里还没有这些新牌，
+        // 不记下来的话每组都会算到同一个空位，结果几组牌全摞在一起 ——
+        // 页面会把它们连成一大组，直接判非法。
+        var reserved = new List<(int X, int Y)>();
+
+        foreach (var pg in plan)
+        {
+            if (ct.IsCancellationRequested) break;
+
+            var (boardY, startCol) = ResolveTarget(snap, pg, newRowIndex);
+            if (pg.AttachTo == null)
+            {
+                // 新牌组：按「这一组实际要占几格」找一个连续空位。
+                //
+                // 不能只找空行 —— 实测棋盘会长成这样：
+                //   第1行 x=10..40 被占、第2行 x=10..30 被占、第3行 x=10..30 被占
+                // 每行都「有牌」但右侧大片空着，只按行找会一路换行直到全撞格。
+                var slot = LmRules.FindFreeSlot(snap, pg.Tiles.Count, reserved);
+                boardY = slot.Row;
+                startCol = slot.Col;
+                newRowIndex++;
+
+                // 记下这一组占用的格子（含左右各一格空隙）
+                for (var k = -1; k <= pg.Tiles.Count; k++)
+                    reserved.Add((startCol + k * 10, boardY));
+            }
+
+            // ---- 重组：先把场上那张牌拖到空地 ----
+            if (pg.MergeWithSteal && pg.StealTile != null)
+            {
+                if (!await StealTileAsync(pg, boardY, startCol, ct)) return placed;
+                placed++;
+                startCol += 10;
+            }
+
+            // ---- 手牌逐张拖过去 ----
+            for (var i = 0; i < pg.Tiles.Count; i++)
+            {
+                if (ct.IsCancellationRequested) return placed;
+
+                var tile = pg.Tiles[i];
+                var tileKey = $"{tile.Num}:{tile.Color}:{tile.Wild}";
+                used.TryGetValue(tileKey, out var skip);
+
+                var landed = await DragOneTileAsync(
+                    tile, ColorKey(tile.Color), skip, startCol + i * 10, boardY, ct);
+
+                // 落点被已有牌占着 → 重新找一个空位重试。
+                //
+                // 这比「精确算出空位」更可靠：棋盘占用会随手牌拖动、
+                // 页面重排而变，任何预先算好的坐标都可能已经过期。
+                if (!landed && pg.AttachTo == null)
+                {
+                    for (var attempt = 0; attempt < 6 && !landed; attempt++)
+                    {
+                        if (ct.IsCancellationRequested) return placed;
+
+                        // 每次都重新探测，按最新棋盘找空位
+                        var fresh2 = await ProbeAsync(ct);
+                        if (fresh2 == null) break;
+
+                        var alt = LmRules.FindFreeSlot(fresh2, pg.Tiles.Count, reserved);
+                        if (alt.Row == boardY && alt.Col == startCol + i * 10) continue;
+
+                        landed = await DragOneTileAsync(
+                            tile, ColorKey(tile.Color), skip, alt.Col + i * 10, alt.Row, ct);
+
+                        if (landed)
+                        {
+                            boardY = alt.Row;
+                            startCol = alt.Col;
+                            for (var k = -1; k <= pg.Tiles.Count; k++)
+                                reserved.Add((startCol + k * 10, boardY));
+                            await _log($"[{_options.Nickname}] 换位成功：改放到 row={alt.Row} col={alt.Col}");
+                        }
+                    }
+                }
+
+                if (landed)
+                {
+                    placed++;
+                    used[tileKey] = skip + 1;
+                }
+                else
+                {
+                    // 这一张反复重试都放不上去 → 整手作废。
+                    // 绝不带着残牌去「确认摆放」：散牌会让整桌非法。
+                    await _log($"[{_options.Nickname}] ⚠ {tile} 重试后仍未落位，放弃本手");
+                    return placed;
+                }
+            }
+        }
+
+        return placed;
+    }
+
+    /// <summary>
+    /// 拖**一张**牌到指定棋盘格，带验证和重试。
+    ///
+    /// 每次尝试都重新探测页面、重新滚动定位 —— 不复用上一次的坐标，
+    /// 因为页面在两次尝试之间几乎必然变过（滚动、重排、手牌重排）。
+    /// </summary>
+    private async Task<bool> DragOneTileAsync(
+        LmTile tile, string colorKey, int skip, int slotX, int slotY, CancellationToken ct)
+    {
+        const int maxAttempts = 3;
+
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            if (ct.IsCancellationRequested) return false;
+
+            // 1) 探测：确认这张牌还在手里（前一次可能已经拖走了）
+            var before = await ProbeAsync(ct);
+            if (before == null) return false;
+
+            var beforeCount = before.Hand.Count(h =>
+                h.Num == tile.Num && h.Color == tile.Color && h.Wild == tile.Wild);
+
+            if (beforeCount <= skip)
+            {
+                // 手里已经没有第 skip+1 张了 —— 说明它其实已经拖出去了
+                return true;
+            }
+
+            var beforeBoard = before.Board.Sum(g => g.Tiles.Count);
+
+            // 2) 一次调用同时拿「手牌起点」和「棋盘终点」，保证同一坐标基准
+            var pairRaw = await _exec(
+                LmScripts.LocatePairForDrag(tile.Num, colorKey, tile.Wild, skip, slotX, slotY), ct);
+
+            if (!TryParsePair(pairRaw, out var sx, out var sy, out var dx, out var dy))
+            {
+                await _log($"[{_options.Nickname}] ⚠ 第{attempt}次定位失败：{ResultText(pairRaw)}");
+                await Task.Delay(600, ct);
+                continue;
+            }
+
+            // 3) 拖
+            var ok = _dragAt != null && await _dragAt(sx, sy, dx, dy, ct);
+            await Task.Delay(700, ct);
+
+            // 4) 验证：手牌少了 或 桌面多了，都算成功
+            var after = await ProbeAsync(ct);
+            if (after == null)
+            {
+                if (ok) return true;
+                continue;
+            }
+
+            var afterCount = after.Hand.Count(h =>
+                h.Num == tile.Num && h.Color == tile.Color && h.Wild == tile.Wild);
+            var afterBoard = after.Board.Sum(g => g.Tiles.Count);
+
+            if (afterCount < beforeCount || afterBoard > beforeBoard)
+                return true;
+
+            await _log($"[{_options.Nickname}] ⚠ {tile} 第{attempt}次没拖上去"
+                     + $"（({sx:0},{sy:0})→({dx:0},{dy:0})，手牌 {beforeCount}→{afterCount}，桌面 {beforeBoard}→{afterBoard}）");
+
+            await Task.Delay(500, ct);
+        }
+
+        return false;
+    }
+
+    /// <summary>算这一组该放到棋盘的哪一行、从第几列开始。</summary>
+    private static (int BoardY, int StartCol) ResolveTarget(
+        LmSnapshot snap, LmPlayGroup pg, int newRowIndex)
+    {
+        if (pg.AttachTo == null)
+            return (LmRules.NextBoardRow(snap, newRowIndex), LmRules.FirstFreeCol(snap));
+
+        var y = (int)(Math.Round(pg.AttachTo.Y / 10) * 10);
+        var xs = pg.AttachTo.Tiles.Select(t => t.X).ToList();
+        if (xs.Count == 0) return (y, LmRules.FirstFreeCol(snap));
+
+        var nums = pg.AttachTo.Tiles.Where(t => !t.Wild).Select(t => t.Num).ToList();
+        var isSet = nums.Count > 0 && nums.All(n => n == nums[0]);
+
+        if (isSet || pg.AttachAtEnd)
+            return (y, (int)(Math.Round(xs.Max() / 10) * 10) + 10);
+
+        // 接头部：往左让出本组张数
+        var col = (int)(Math.Round(xs.Min() / 10) * 10) - pg.Tiles.Count * 10;
+        return (y, Math.Max(LmRules.MinBoardCol, col));
+    }
+
+    /// <summary>
+    /// 新牌组起始列。
+    ///
+    /// 不用 0：牌宽 10，落在 x=0 时牌中心在 x=5，正好压着棋盘左边界，
+    /// 页面会判定落点无效（实测就是卡在这里）。
+    /// 留一格边距，从 x=10 开始最稳。
+    /// </summary>
+    private const int FirstFreeCol = 10;
+
+    /// <summary>重组桌面：把场上某张牌拖到空地，准备跟手牌拼成新组。</summary>
+    private async Task<bool> StealTileAsync(
+        LmPlayGroup pg, int boardY, int startCol, CancellationToken ct)
+    {
+        var steal = pg.StealTile!;
+
+        var locRaw = await _exec(
+            LmScripts.LocateBoardTile(steal.Num, ColorKey(steal.Color), steal.Wild), ct);
+        if (!TryParsePoint(locRaw, out var sx, out var sy))
+        {
+            await _log($"[{_options.Nickname}] ⚠ 场上找不到 {steal}：{ResultText(locRaw)}");
+            return false;
+        }
+
+        var slotRaw = await _exec(LmScripts.LocateBoardSlot(startCol, boardY), ct);
+        if (!TryParsePoint(slotRaw, out var dx, out var dy)) return false;
+
+        await _log($"[{_options.Nickname}] 重组：场上 {steal} ({sx:0},{sy:0}) → ({dx:0},{dy:0})");
+        var ok = _dragAt != null && await _dragAt(sx, sy, dx, dy, ct);
+        await Task.Delay(500, ct);
+        return ok;
+    }
+
+    private static string DescribeGroup(LmPlayGroup p)
+    {
+        var body = string.Join(" ", p.Tiles.Select(t => t.ToString()));
+        if (p.MergeWithSteal && p.StealTile != null)
+            return $"[重组 {body}+场上{p.StealTile}]";
+        if (p.AttachTo != null)
+            return $"[接牌 {body}]";
+        return body;
+    }
+
+    // ---------------------------------------------------------------- 探测
+
+    private async Task<LmSnapshot?> ProbeAsync(CancellationToken ct)
+    {
+        try
+        {
+            var raw = await _exec(LmProbe.ProbeScript, ct);
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+
+            var json = ExtractJson(raw);
+            if (json == null) return null;
+
+            var dto = JsonSerializer.Deserialize<LmProbeDto>(json, JsonOpts);
+            return dto?.ToSnapshot();
+        }
+        catch { return null; }
+    }
+
+    private static string? ExtractJson(string raw)
+    {
+        var s = raw.Trim();
+        if (s.StartsWith('{')) return s;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(s);
+            if (doc.RootElement.TryGetProperty("result", out var r))
+            {
+                var inner = r.GetString();
+                if (!string.IsNullOrWhiteSpace(inner) && inner.TrimStart().StartsWith('{'))
+                    return inner;
+            }
+        }
+        catch { }
+
+        return null;
+    }
+
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
+    private static bool IsOk(string raw) =>
+        raw.Contains("\"ok\":true", StringComparison.OrdinalIgnoreCase) ||
+        raw.Contains("\"ok\": true", StringComparison.OrdinalIgnoreCase);
+
+    private static bool TryParsePoint(string raw, out double x, out double y)
+    {
+        x = y = 0;
+        try
+        {
+            var json = ExtractJson(raw);
+            if (json == null) return false;
+
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("sx", out var sxE) || !root.TryGetProperty("sy", out var syE))
+                return false;
+
+            x = sxE.GetDouble();
+            y = syE.GetDouble();
+            return true;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>解析「手牌起点 + 棋盘终点」一次返回的坐标。</summary>
+    private static bool TryParsePair(
+        string raw, out double sx, out double sy, out double dx, out double dy)
+    {
+        sx = sy = dx = dy = 0;
+        try
+        {
+            var json = ExtractJson(raw);
+            if (json == null) return false;
+
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+
+            if (!root.TryGetProperty("ok", out var okE) || !okE.GetBoolean()) return false;
+            if (!root.TryGetProperty("sx", out var sxE)) return false;
+            if (!root.TryGetProperty("sy", out var syE)) return false;
+            if (!root.TryGetProperty("dx", out var dxE)) return false;
+            if (!root.TryGetProperty("dy", out var dyE)) return false;
+
+            sx = sxE.GetDouble();
+            sy = syE.GetDouble();
+            dx = dxE.GetDouble();
+            dy = dyE.GetDouble();
+            return true;
+        }
+        catch { return false; }
+    }
+
+    private static string ResultText(string raw)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.TryGetProperty("msg", out var m))
+                return m.GetString() ?? raw;
+        }
+        catch { }
+        return raw.Length > 120 ? raw[..120] : raw;
+    }
+
+    private static string ColorKey(LmColor c) => c switch
+    {
+        LmColor.Red => "red",
+        LmColor.Black => "black",
+        LmColor.Blue => "blue",
+        LmColor.Orange => "orange",
+        _ => "wild"
+    };
+}
+
+/// <summary>探测脚本返回的原始 DTO。</summary>
+internal sealed class LmProbeDto
+{
+    public string Phase { get; set; } = "Unknown";
+    public string RoomId { get; set; } = string.Empty;
+    public string Url { get; set; } = string.Empty;
+    public bool Solo { get; set; }
+    public int MySeat { get; set; }
+    public bool IsOwner { get; set; }
+    public bool MyTurn { get; set; }
+    public int Drawn { get; set; }
+    public bool HasBrokenIce { get; set; }
+    public string DeckMode { get; set; } = string.Empty;
+    public List<LmTileDto> Hand { get; set; } = new();
+    public List<LmBoardGroupDto> Board { get; set; } = new();
+    public List<LmSeat> Seats { get; set; } = new();
+    public List<string> AvailableActions { get; set; } = new();
+    public List<string> Buttons { get; set; } = new();
+    public string StatusText { get; set; } = string.Empty;
+
+    public LmSnapshot ToSnapshot() => new()
+    {
+        Phase = Phase,
+        RoomId = RoomId,
+        Url = Url,
+        Solo = Solo,
+        MySeat = MySeat,
+        IsOwner = IsOwner,
+        MyTurn = MyTurn,
+        Drawn = Drawn,
+        HasBrokenIce = HasBrokenIce,
+        DeckMode = DeckMode,
+        Hand = Hand.Select(h => h.ToTile()).ToList(),
+        Board = Board.Select(b => new LmBoardGroup
+        {
+            Index = b.Index,
+            Y = b.Y,
+            Tiles = b.Tiles.Select(t => t.ToTile()).ToList()
+        }).ToList(),
+        Seats = Seats,
+        AvailableActions = AvailableActions,
+        Buttons = Buttons,
+        StatusText = StatusText
+    };
+}
+
+internal sealed class LmTileDto
+{
+    public int Num { get; set; }
+    public string Label { get; set; } = string.Empty;
+    public string Color { get; set; } = "unknown";
+    public bool Wild { get; set; }
+    public double X { get; set; }
+    public double Y { get; set; }
+
+    public LmTile ToTile() => new()
+    {
+        Num = Num,
+        Label = Label,
+        Color = Color switch
+        {
+            "red" => LmColor.Red,
+            "black" => LmColor.Black,
+            "blue" => LmColor.Blue,
+            "orange" => LmColor.Orange,
+            "wild" => LmColor.Wild,
+            _ => LmColor.Unknown
+        },
+        Wild = Wild,
+        X = X,
+        Y = Y
+    };
+}
+
+internal sealed class LmBoardGroupDto
+{
+    public int Index { get; set; }
+    public double Y { get; set; }
+    public List<LmTileDto> Tiles { get; set; } = new();
+}

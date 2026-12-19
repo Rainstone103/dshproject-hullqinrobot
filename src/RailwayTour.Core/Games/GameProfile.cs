@@ -10,7 +10,13 @@ public enum GameKind
     /// <summary>铁路环游 · 欧洲版。</summary>
     RailwayEu,
     /// <summary>牛头王（6 nimmt! / Take 5）。</summary>
-    Nimmt
+    Nimmt,
+
+    /// <summary>截码战（Decrypto）：两队对抗的语言类游戏。</summary>
+    Jmz,
+
+    /// <summary>拉密（Rummikub）：数字牌组牌游戏。</summary>
+    Lm
 }
 
 /// <summary>一个游戏模式的元数据：地址、牌组选项、是否已实现。</summary>
@@ -35,6 +41,15 @@ public sealed class GameProfile
 
     /// <summary>是否已实现自动化。</summary>
     public bool Implemented { get; init; } = true;
+
+    /// <summary>
+    /// 是否必须用大模型（本地算法不可用）。
+    ///
+    /// 截码战是语言联想游戏：要给「队友能解、对手解不出」的线索，
+    /// 本地算法只能给出「关键词前两个字」这种废线索，
+    /// 结果是自己误传两次直接输。所以宁可拦住，也不给假 AI。
+    /// </summary>
+    public bool RequiresLlm { get; init; }
 
     /// <summary>未实现时的说明。</summary>
     public string? Note { get; init; }
@@ -132,7 +147,36 @@ public sealed class GameProfile
         PlayerCounts = new[] { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }
     };
 
-    public static IReadOnlyList<GameProfile> All { get; } = new[] { RailwayUs, RailwayEu, Catan, Nimmt };
+    public static readonly GameProfile Jmz = new()
+    {
+        Kind = GameKind.Jmz,
+        DisplayName = "截码战",
+        BaseUrl = "https://game.hullqin.cn/jmz",
+        // 截码战必须双队对抗：红队奇数座位、蓝队偶数座位。
+        // 最少 4 人（2v2），最多 8 人（4v4）。
+        PlayerCounts = new[] { 4, 5, 6, 7, 8 },
+        Implemented = true,
+        RequiresLlm = true,
+        Note = "截码战：两队各 4 个秘密关键词，加密员给 3 条线索传密码，" +
+               "队友解码、对手拦截。先截码 2 次获胜，误传 2 次落败。" +
+               "（需要大模型：线索要拿捏「队友能懂、对手不能懂」，本地算法做不到）"
+    };
+
+    public static readonly GameProfile Lm = new()
+    {
+        Kind = GameKind.Lm,
+        DisplayName = "拉密",
+        BaseUrl = "https://game.hullqin.cn/lm",
+        // 经典版 2 张百搭，豪华版 8 张百搭
+        DeckOptions = new[] { "经典版（2 百搭）", "豪华版（8 百搭）" },
+        PlayerCounts = new[] { 2, 3, 4 },
+        Implemented = true,
+        Note = "拉密：把手上牌凑成顺组（同色连号）或群组（同号异色），" +
+               "首次出牌需破冰（合计 ≥30 分），先出完手牌者胜。"
+    };
+
+    public static IReadOnlyList<GameProfile> All { get; } =
+        new[] { RailwayUs, RailwayEu, Catan, Nimmt, Jmz, Lm };
 
     public static GameProfile FromKind(GameKind kind) =>
         All.FirstOrDefault(p => p.Kind == kind) ?? RailwayUs;
@@ -141,5 +185,7 @@ public sealed class GameProfile
         string.Equals(variant, "eu", StringComparison.OrdinalIgnoreCase) ? RailwayEu
         : string.Equals(variant, "ktd", StringComparison.OrdinalIgnoreCase) ? Catan
         : string.Equals(variant, "ntw", StringComparison.OrdinalIgnoreCase) ? Nimmt
+        : string.Equals(variant, "jmz", StringComparison.OrdinalIgnoreCase) ? Jmz
+        : string.Equals(variant, "lm", StringComparison.OrdinalIgnoreCase) ? Lm
         : RailwayUs;
 }

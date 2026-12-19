@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -13,5 +13,7 @@
     <EmbeddedResource Include="Automation\ProbeScript.js" />
     <EmbeddedResource Include="Automation\CatanProbe.js" />
     <EmbeddedResource Include="Automation\NimmtProbe.js" />
+    <EmbeddedResource Include="Automation\JmzProbe.js" />
+    <EmbeddedResource Include="Automation\LmProbe.js" />
   </ItemGroup>
 </Project>

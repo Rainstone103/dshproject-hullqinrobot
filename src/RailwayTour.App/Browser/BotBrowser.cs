@@ -97,6 +97,16 @@ public sealed class BotBrowser : IAsyncDisposable
         core.Settings.AreBrowserAcceleratorKeysEnabled = !IsReadOnly;
         core.Settings.IsZoomControlEnabled = false;
 
+        // ⚠ 千万不要设 View.ZoomFactor。
+        //
+        // 设了之后 getBoundingClientRect() 返回的是「缩放后」的坐标，
+        // 而 CDP 的 Input.dispatchMouseEvent 用的是「未缩放」的视口坐标，
+        // 两者差 1/zoom 倍（zoom=0.7 时差 1.43 倍）。
+        // 后果很隐蔽：靠近原点的牌可能碰巧还能点中，越往后偏得越多，
+        // 表现就是「第一张能拖、后面全失败」，极难排查。
+        //
+        // 页面高度问题改用「把宿主窗口开大」解决（见 MainWindow 的 hostHeight）。
+
         // 每个窗口一个不同的 UA
         core.Settings.UserAgent = UserAgent;
 
@@ -122,13 +132,23 @@ public sealed class BotBrowser : IAsyncDisposable
     /// <summary>
     /// 只读守卫：吞掉一切真人输入（isTrusted），放过脚本合成的点击。
     /// 每次导航都会自动注入。
+    ///
+    /// ⚠ 关键例外：**AI 自己通过 CDP 发出的鼠标事件也是 isTrusted=true**。
+    /// 之前无条件拦 isTrusted，结果拉密的拖拽全被吞掉 ——
+    /// 事件确实到了页面（我们在页面里能监听到），但被这里
+    /// stopPropagation 掐死，React 收不到，牌一动不动。
+    /// 所以留一个开关 __railwayTourAllowInput，AI 发输入前置位、发完清掉。
     /// </summary>
     private const string ReadOnlyGuardScript = """
         (function(){
           if (window.__railwayTourReadOnly) return;
           window.__railwayTourReadOnly = true;
+          window.__railwayTourAllowInput = false;
           function block(e){
-            if (e && e.isTrusted) { e.stopPropagation(); e.preventDefault(); }
+            if (!e || !e.isTrusted) return;                 // 脚本合成的点击：放行
+            if (window.__railwayTourAllowInput) return;     // AI 自己发的输入：放行
+            e.stopPropagation();
+            e.preventDefault();
           }
           ['pointerdown','pointerup','mousedown','mouseup','click','dblclick',
            'contextmenu','wheel','touchstart','touchend','keydown','keyup','keypress']
@@ -145,6 +165,63 @@ public sealed class BotBrowser : IAsyncDisposable
         if (IsReady) View.CoreWebView2.Navigate(url);
         return Task.CompletedTask;
     });
+
+    /// <summary>
+    /// 确保页面视口够高（拉密需要 ~900 CSS px）。
+    ///
+    /// 为什么不用 View.ZoomFactor：
+    /// 它会让 getBoundingClientRect() 返回缩放后坐标，而 CDP 鼠标事件
+    /// 用未缩放坐标，两者差 1/zoom 倍 —— 表现为「前几张能拖、越往后越偏」，
+    /// 极难排查。
+    ///
+    /// 为什么不用 CSS transform：同样破坏坐标一致性。
+    ///
+    /// 用 CDP 的 Emulation.setDeviceMetricsOverride：
+    /// 它直接改视口尺寸，getBoundingClientRect 和鼠标事件用的是同一套坐标，
+    /// 而且能让页面真正「变高」，把手牌纳入视口。
+    /// 必须带 deviceScaleFactor=1 和 mobile=false，否则又引入缩放。
+    /// </summary>
+    public async Task EnsureTallViewportAsync(CancellationToken ct = default)
+    {
+        if (!IsReady) return;
+        try
+        {
+            var payload = JsonSerializer.Serialize(new
+            {
+                width = 1400,
+                height = 1200,
+                deviceScaleFactor = 1,
+                mobile = false
+            });
+            await View.CoreWebView2
+                .CallDevToolsProtocolMethodAsync("Emulation.setDeviceMetricsOverride", payload)
+                .WaitAsync(ct);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[BotBrowser {DisplayName}] 设置视口失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 开关「允许可信输入」。
+    ///
+    /// 只读窗口会拦掉所有 isTrusted 事件（防止真人操作 AI 窗口），
+    /// 但 AI 自己用 CDP 发的鼠标事件也是 isTrusted —— 不放开就被一起拦掉。
+    /// 所以每次发输入前置位，发完立刻清掉，真人操作仍然被挡。
+    /// </summary>
+    private async Task SetAllowInputAsync(bool allow, CancellationToken ct)
+    {
+        if (!IsReady) return;
+        try
+        {
+            await View.CoreWebView2.ExecuteScriptAsync(
+                $"window.__railwayTourAllowInput = {(allow ? "true" : "false")};").WaitAsync(ct);
+        }
+        catch (OperationCanceledException) { }
+        catch { }
+    }
 
     /// <summary>把调用封送到 UI 线程（WebView2 的所有成员只能在创建它的线程访问）。</summary>
     private Task<T> OnUiAsync<T>(Func<Task<T>> action)
@@ -251,6 +328,120 @@ public sealed class BotBrowser : IAsyncDisposable
             {
                 System.Diagnostics.Debug.WriteLine($"[BotBrowser {DisplayName}] ClickAtAsync 失败: {ex.Message}");
                 return false;
+            }
+        });
+
+    /// <summary>
+    /// 真实鼠标**拖拽**：从 (sx,sy) 拖到 (dx,dy)。
+    ///
+    /// 拉密必须用拖拽 —— 点击事件会正常触发，但页面不处理。
+    /// 而且必须是 CDP 的真实输入事件：React 不认 dispatchEvent 合成的事件，
+    /// 实测「点击 SVG 牌」时 pointerdown/pointerup/click 全都触发了，
+    /// 页面却毫无反应；换成 Input.dispatchMouseEvent 拖拽立刻生效。
+    ///
+    /// 中间要插多次 mouseMoved，否则页面收不到拖拽过程（会当成普通点击）。
+    /// </summary>
+    public Task<bool> DragAtAsync(double sx, double sy, double dx, double dy, CancellationToken ct = default) =>
+        OnUiAsync(async () =>
+        {
+            if (!IsReady) return false;
+
+            try
+            {
+                // 放开只读守卫（否则下面的可信事件会被拦掉），拖完再关上。
+                await SetAllowInputAsync(true, ct);
+
+                // 锁住滚动位置。
+                //
+                // 拉密页面在「点清空按钮」「重渲染」时会自己滚动（实测跳 181px），
+                // 一滚，调用方算好的屏幕坐标就全部失效，牌拖不动而且不报错。
+                // 这里在拖拽期间把 scrollY 钉住，拖完还原。
+                double lockedScrollY = 0;
+                try
+                {
+                    var raw = await View.CoreWebView2.ExecuteScriptAsync(
+                        "window.__rtScrollLock = window.scrollY || 0; window.__rtScrollLock;");
+                    if (double.TryParse(raw, out var v)) lockedScrollY = v;
+                }
+                catch { }
+
+                // 起点按下
+                await View.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", JsonSerializer.Serialize(new
+                {
+                    type = "mouseMoved",
+                    x = sx,
+                    y = sy,
+                    button = "none",
+                    buttons = 0
+                }));
+
+                await View.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", JsonSerializer.Serialize(new
+                {
+                    type = "mousePressed",
+                    x = sx,
+                    y = sy,
+                    button = "left",
+                    buttons = 1,
+                    clickCount = 1
+                }));
+
+                await Task.Delay(120, ct);
+
+                // 分步移动（太少会被当成点击，太多浪费时间）
+                const int steps = 12;
+                for (var i = 1; i <= steps; i++)
+                {
+                    var mx = sx + (dx - sx) * i / steps;
+                    var my = sy + (dy - sy) * i / steps;
+                    await View.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", JsonSerializer.Serialize(new
+                    {
+                        type = "mouseMoved",
+                        x = mx,
+                        y = my,
+                        button = "left",
+                        buttons = 1
+                    }));
+                    await Task.Delay(45, ct);
+                }
+
+                await Task.Delay(140, ct);
+
+                // 终点松开
+                await View.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", JsonSerializer.Serialize(new
+                {
+                    type = "mouseReleased",
+                    x = dx,
+                    y = dy,
+                    button = "left",
+                    buttons = 0,
+                    clickCount = 1
+                }));
+
+                // 拖完把滚动位置钉回去（页面可能在中途自己滚了）
+                try
+                {
+                    await View.CoreWebView2.ExecuteScriptAsync(
+                        $"if(Math.abs((window.scrollY||0) - {lockedScrollY.ToString(System.Globalization.CultureInfo.InvariantCulture)}) > 1) window.scrollTo(0, {lockedScrollY.ToString(System.Globalization.CultureInfo.InvariantCulture)});");
+                }
+                catch { }
+
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[BotBrowser {DisplayName}] DragAtAsync 失败: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                // 用 CancellationToken.None：调用方的 ct 可能已经取消，
+                // 用它的话这里会立刻抛异常，标志就复位不了 ——
+                // 实测残留 allowInput=true 之后，只读守卫对真人操作也失效了。
+                await SetAllowInputAsync(false, CancellationToken.None);
             }
         });
 
