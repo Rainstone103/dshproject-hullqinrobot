@@ -118,8 +118,26 @@ public sealed class LmSnapshot
     /// <summary>已经摸了几张牌（未破冰时显示）。</summary>
     public int Drawn { get; set; }
 
+    /// <summary>
+    /// 当前回合号（页面上的「第 N 回合」）。
+    ///
+    /// 这个字段是用来判断「本回合是否已经做过动作」的。
+    /// 只用「手牌数 + 桌面组数」判断会出错：摸一张又出一张，
+    /// 手牌数就回到原值，Bot 会误以为这回合已经做过，从此再也不动。
+    /// </summary>
+    public int Turn { get; set; }
+
     /// <summary>是否已破冰。</summary>
     public bool HasBrokenIce { get; set; }
+
+    /// <summary>
+    /// 牌堆是否已经空了。
+    ///
+    /// 牌堆空后「摸一张牌」按钮仍然可点，点了只弹提示、回合不推进。
+    /// Bot 不知道就会一直点，满屏「已摸一张牌」但游戏原地不动。
+    /// 这时候唯一能做的就是把手里的牌尽量出掉。
+    /// </summary>
+    public bool DeckEmpty { get; set; }
 
     /// <summary>版本（经典版 / 豪华版）。</summary>
     public string DeckMode { get; set; } = string.Empty;

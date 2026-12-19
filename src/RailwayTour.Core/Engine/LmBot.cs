@@ -80,6 +80,9 @@ public sealed class LmBot : IGameBot
 
     /// <summary>「按实际人数开局」的日志只打一次。</summary>
     private bool _shrunkLogged;
+
+    /// <summary>「牌堆已空」的日志只打一次。</summary>
+    private bool _deckEmptyLogged;
     private bool _needsReset;
 
     private readonly ReplaySession _replay = new();
@@ -402,9 +405,22 @@ public sealed class LmBot : IGameBot
     /// </summary>
     private static string GroupFingerprint(LmPlayGroup g)
     {
-        return string.Join(",", g.Tiles
+        var hand = string.Join(",", g.Tiles
             .Select(t => $"{t.Color}:{t.Num}:{t.WildKind}")
             .OrderBy(s => s, StringComparer.Ordinal));
+
+        // 指纹要带上「接到哪一组」。
+        //
+        // 只用组内手牌的话，「接牌 6橙」和「6橙 自己组新组」指纹相同，
+        // 一个被拒会把另一个也拉黑；反过来，同一个 6橙 接到不同组
+        // 却被当成同一个方案，导致有效的接法永远试不到。
+        var target = g.AttachTo == null
+            ? "new"
+            : $"attach:{g.AttachTo.Y}:{string.Join("|", g.AttachTo.Tiles
+                .Select(t => t.Wild ? "W" : $"{t.Color}:{t.Num}")
+                .OrderBy(s => s, StringComparer.Ordinal))}";
+
+        return $"{hand}@{target}";
     }
 
     /// <summary>清掉超过 10 分钟的拒绝记录，避免永久封死某些组合。</summary>
@@ -425,12 +441,39 @@ public sealed class LmBot : IGameBot
             return false;
         }
 
-        // 一回合只做一件事：出牌 或 摸牌
-        var key = $"turn:{snap.Hand.Count}:{snap.Board.Count}:{snap.Drawn}";
+        // 一回合只做一件事：出牌 或 摸牌。
+        //
+        // ⚠ key 必须带**回合号**。
+        //
+        // 原来只用「手牌数 + 桌面组数 + 已摸张数」，这三个数会在不同回合
+        // 碰巧相同（摸一张又出一张就回来了），一旦相同就被当成「这回合已经做过」，
+        // 直接 return —— Bot 从此再也不动。
+        // 现场就是这样：12:41 之后 27 分钟没有任何动作，只剩循环心跳。
+        var key = $"turn:{snap.Turn}:{snap.Hand.Count}:{snap.Board.Count}:{snap.Drawn}";
         if (_lastActionKey == key)
         {
             await Task.Delay(_options.PollIntervalMs, ct);
             return false;
+        }
+
+        // 动手之前先看桌面干不干净。
+        //
+        // 桌上只要有一组散牌（上一手失败留下的），整盘就是非法状态，
+        // 无论这一手摆得多对，「确认摆放」都会被页面拒绝。
+        // 不先清掉就会一直重试、一直被拒 —— 现场就是这样空转十几手。
+        var dirtyGroups = snap.Board
+            .Where(g => g.Tiles.Count > 0 && !LmRules.IsValidGroup(g.Tiles, out _))
+            .ToList();
+
+        if (dirtyGroups.Count > 0)
+        {
+            await _log($"[{_options.Nickname}] 桌上有 {dirtyGroups.Count} 组散牌，先清空"
+                     + $"（{string.Join(" ", dirtyGroups.Select(g => string.Join("", g.Tiles.Select(t => t.Label))))}）");
+
+            await _exec(LmScripts.ResetTurn(), ct);
+            await Task.Delay(800, ct);
+            _lastActionKey = key;
+            return true;
         }
 
         // 算这一手牌。
@@ -487,24 +530,62 @@ public sealed class LmBot : IGameBot
 
         if (plan.Count == 0)
         {
-            var raw = await _exec(LmScripts.DrawTile(), ct);
-            await _log($"[{_options.Nickname}] 出不了牌，摸一张: {ResultText(raw)}");
-            if (IsOk(raw))
+            // 牌堆空了就别再点摸牌了 ——
+            // 按钮仍然可点，点了只弹「牌堆已经空了，无法摸牌」，回合不推进。
+            // 现场满屏「已摸一张牌」空转一百多回合就是这么来的。
+            if (snap.DeckEmpty)
             {
-                _lastActionKey = key;
-                // 摸完牌整理一下，下一回合定位更干净
-                await _exec(LmScripts.SortHand(), ct);
+                if (!_deckEmptyLogged)
+                {
+                    _deckEmptyLogged = true;
+                    await _log($"[{_options.Nickname}] 牌堆已空，手里也没法出牌，等这一局结束");
+                }
+                await Task.Delay(Math.Max(1500, _options.PollIntervalMs), ct);
+                return false;
             }
+
+            var raw = await _exec(LmScripts.DrawTile(), ct);
+            var ok = IsOk(raw);
+
+            // 摸牌失败说明不是我的回合（按钮不可点）。
+            // 这条日志很关键：之前 DrawTile 不检查按钮状态，
+            // 一直返回「已摸一张牌」，实际一张没摸到，
+            // 结果空转了几十回合，两边手牌一直是 18/19 张。
+            if (!ok)
+            {
+                await _log($"[{_options.Nickname}] 摸牌失败：{ResultText(raw)}");
+                await Task.Delay(_options.PollIntervalMs, ct);
+                return false;
+            }
+
+            await _log($"[{_options.Nickname}] 出不了牌，摸一张: {ResultText(raw)}");
+            _lastActionKey = key;
+
+            // 摸完牌整理一下，下一回合定位更干净
+            await _exec(LmScripts.SortHand(), ct);
             await Task.Delay(_options.ActionDelayMs, ct);
             return true;
         }
 
-        var placed = await ExecutePlanAsync(snap, plan, ct);
+        var (placed, want) = await ExecutePlanAsync(snap, plan, ct);
 
-        var totalWant = plan.Sum(p => p.Tiles.Count) + plan.Count(p => p.MergeWithSteal);
-        if (placed < totalWant)
+        // 一张都没打算拖（全被跳过）→ 直接摸牌，别清空重算。
+        //
+        // 不清空重算很重要：重算会得到一模一样的方案、又全被跳过，
+        // 于是每 20 秒空转一次。现场日志就是这个样子。
+        if (want == 0)
         {
-            await _log($"[{_options.Nickname}] ⚠ 本手没拖完整（{placed}/{totalWant} 张），清空后摸牌");
+            await _log($"[{_options.Nickname}] 这一手全接不上，直接摸牌");
+            await _exec(LmScripts.DrawTile(), ct);
+            await _exec(LmScripts.SortHand(), ct);
+            _lastActionKey = key;
+            await Task.Delay(_options.ActionDelayMs, ct);
+            return true;
+        }
+
+        if (placed < want)
+        {
+            await _log($"[{_options.Nickname}] ⚠ 本手没拖完整（{placed}/{want} 张），清空后摸牌");
             await _exec(LmScripts.ResetTurn(), ct);
             await Task.Delay(600, ct);
             await _exec(LmScripts.DrawTile(), ct);
@@ -545,6 +626,34 @@ public sealed class LmBot : IGameBot
             // 整桌非法之后每一手都会被拒，Bot 就彻底卡死了。
             await _exec(LmScripts.ResetTurn(), ct);
             await Task.Delay(600, ct);
+
+            // ⚠ 清一次不一定够。
+            //
+            // 现场出现过：点过「清空本回合操作」之后，桌上仍然留着
+            // 孤零零的 `5@60,40`、`9@80,40`、`2@100,40`、`1@10,50` 几张散牌。
+            // 只要这些散牌还在，整盘就是非法状态，
+            // 之后每一次「确认摆放」都会被拒 —— 而 Bot 并不知道是散牌的问题，
+            // 只会一遍遍重试同一手牌。
+            //
+            // 所以这里要核对：桌面是否已经恢复成「全是合法牌组」。
+            // 不合法就再清一次，最多三次。
+            for (var cleanTry = 0; cleanTry < 3; cleanTry++)
+            {
+                var check = await ProbeAsync(ct);
+                if (check == null) break;
+
+                var bad = check.Board
+                    .Where(g => g.Tiles.Count > 0 && !LmRules.IsValidGroup(g.Tiles, out _))
+                    .ToList();
+
+                if (bad.Count == 0) break;
+
+                await _log($"[{_options.Nickname}] 桌面还有 {bad.Count} 组散牌"
+                         + $"（{string.Join(" ", bad.Select(g => string.Join("", g.Tiles.Select(t => t.Label))))}），再清一次");
+                await _exec(LmScripts.ResetTurn(), ct);
+                await Task.Delay(800, ct);
+            }
+
             await _exec(LmScripts.DrawTile(), ct);
             await _exec(LmScripts.SortHand(), ct);
             _needsReset = true;
@@ -598,7 +707,16 @@ public sealed class LmBot : IGameBot
     ///   所以每张牌都重新走一遍「探测 → 滚动定位 → 拖 → 验证」，
     ///   慢一点但每步都可观测、可重试。
     /// </summary>
-    private async Task<int> ExecutePlanAsync(
+    /// <summary>
+    /// 把方案摆到棋盘上。返回 (实际拖上去的张数, 实际打算拖的张数)。
+    ///
+    /// 为什么要返回两个数：接不上的组会被跳过（见 ResolveTarget 的说明），
+    /// 跳过的组不该算进「这一手应该拖几张」。
+    /// 只按整个 plan 算的话，跳过一组就永远「没拖完整」，
+    /// 于是清空、重算、又算出同一个方案、又跳过 —— 无限循环。
+    /// 现场日志就是每 20 秒重复一遍 `9 10 11 + 5 5 5 + 1 1 1`，永远 9/10 张。
+    /// </summary>
+    private async Task<(int Placed, int Want)> ExecutePlanAsync(
         LmSnapshot snap, List<LmPlayGroup> plan, CancellationToken ct)
     {
         // 只有在「上一手拖到一半失败、桌上留了散牌」时才需要清空。
@@ -621,6 +739,7 @@ public sealed class LmBot : IGameBot
         }
 
         var placed = 0;
+        var want = 0;              // 实际打算拖的张数（跳过的组不算）
         var newRowIndex = 0;
         var used = new Dictionary<string, int>();
 
@@ -635,7 +754,50 @@ public sealed class LmBot : IGameBot
         {
             if (ct.IsCancellationRequested) break;
 
-            var (boardY, startCol) = ResolveTarget(snap, pg, newRowIndex);
+            // ⚠ 每组开始前重新探一次棋盘。
+            //
+            // 传进来的 snap 是「本回合刚开始时」的快照，但前几组牌已经拖上去了，
+            // 棋盘早就变了。继续拿旧 snap 算空位，后面的组就会算到刚被占掉的格子，
+            // 两组摞在一起 → 页面判非法 → 整手作废、反复重试。
+            // 现场 `[AI] 本手没拖完整（0/8 张）` 就是这么来的。
+            var live = await ProbeAsync(ct) ?? snap;
+
+            // 接牌要在**当前**棋盘上重新找到那一组。
+            //
+            // pg.AttachTo 里的 X/Y 是「算方案时」的快照坐标。等真正拖牌时，
+            // 页面可能已经重排过（别的组接了牌、组内加了百搭），
+            // 旧坐标指的那一组可能已经不在那儿了 —— 拖过去就是非法落点，
+            // 页面报「场上所有卡牌均为绿色的牌组」，然后整手作废。
+            // 现场 14 次接牌被拒、同一方案反复重试就是这么来的。
+            if (pg.AttachTo != null)
+            {
+                var fresh = LmRules.FindGroupOnBoard(live, pg.AttachTo);
+                if (fresh != null) pg.AttachTo = fresh;
+            }
+
+            // 重组的「场上那张牌」也要用最新坐标。
+            // 拿旧坐标去拖，会拖错牌 —— 那就不只是这一手失败，
+            // 整个棋盘都被弄乱，后面每一手都跟着失败。
+            if (pg.MergeWithSteal && pg.StealTile != null)
+            {
+                var freshTile = LmRules.FindTileOnBoard(live, pg.StealTile);
+                if (freshTile != null) pg.StealTile = freshTile;
+            }
+
+            var target = ResolveTarget(live, pg, newRowIndex);
+
+            // 接不上（左右都放不下）→ 跳过这一组，绝不乱放。
+            if (target == null)
+            {
+                await _log($"[{_options.Nickname}] 跳过接不上的 {string.Join(" ", pg.Tiles.Select(t => t.Label))}"
+                         + $"（目标组左右都没位置）");
+                continue;
+            }
+
+            // 这一组确定要拖了，把它算进「打算拖几张」
+            want += pg.Tiles.Count + (pg.MergeWithSteal ? 1 : 0);
+
+            var (boardY, startCol) = target.Value;
             if (pg.AttachTo == null)
             {
                 // 新牌组：按「这一组实际要占几格」找一个连续空位。
@@ -643,30 +805,64 @@ public sealed class LmBot : IGameBot
                 // 不能只找空行 —— 实测棋盘会长成这样：
                 //   第1行 x=10..40 被占、第2行 x=10..30 被占、第3行 x=10..30 被占
                 // 每行都「有牌」但右侧大片空着，只按行找会一路换行直到全撞格。
-                var slot = LmRules.FindFreeSlot(snap, pg.Tiles.Count, reserved);
+                var slot = LmRules.FindFreeSlot(live, pg.Tiles.Count, reserved);
                 boardY = slot.Row;
                 startCol = slot.Col;
                 newRowIndex++;
 
+                // 落点算错时要有据可查：把选中的格子、以及棋盘上已占的格子
+                // 一起记下来，才能判断是 FindFreeSlot 算错了还是坐标本身不准。
+                var occupiedSample = live.Board
+                    .SelectMany(g => g.Tiles)
+                    .Select(t => $"({(int)(Math.Round(t.X / 10) * 10)},{(int)(Math.Round(t.Y / 10) * 10)})")
+                    .Distinct()
+                    .Take(24);
+
+                await _log($"[{_options.Nickname}] 落点 第{newRowIndex}组 "
+                         + $"{string.Join(" ", pg.Tiles.Select(t => t.Label))} → "
+                         + $"({startCol},{boardY})；棋盘占用 {string.Join(" ", occupiedSample)}");
+
                 // 记下这一组占用的格子（含左右各一格空隙）
                 for (var k = -1; k <= pg.Tiles.Count; k++)
+                    reserved.Add((startCol + k * 10, boardY));
+            }
+            else
+            {
+                // 接牌同样要占格子，必须记进 reserved。
+                //
+                // ⚠ 漏了这一步的后果：同一回合里「接牌 11黑」和新建群组
+                // 「5红 5黑 5橙」会被算到同一个空位，两组摞在一起，
+                // 页面判「场上所有卡牌均为绿色的牌组」，整手作废。
+                // 现场就是这三张 5 反复被拒、反复重试。
+                for (var k = 0; k < pg.Tiles.Count; k++)
                     reserved.Add((startCol + k * 10, boardY));
             }
 
             // ---- 重组：先把场上那张牌拖到空地 ----
             if (pg.MergeWithSteal && pg.StealTile != null)
             {
-                if (!await StealTileAsync(pg, boardY, startCol, ct)) return placed;
+                if (!await StealTileAsync(pg, boardY, startCol, ct)) return (placed, want);
                 placed++;
                 startCol += 10;
             }
 
             // ---- 手牌逐张拖过去 ----
-            for (var i = 0; i < pg.Tiles.Count; i++)
-            {
-                if (ct.IsCancellationRequested) return placed;
+            //
+            // ⚠ 必须先把组内牌按「摆到棋盘上的实际顺序」排好。
+            //
+            // 引擎 FindAllGroups 挑牌时只保证**组合合法**，不保证顺序：
+            // 它挑出的 `9 11 12 🌝`（🌝 代表 10）在逻辑上等于 9-10-11-12，
+            // 但按原顺序摆到棋盘上就是 `9 11 12 百搭` —— 页面按位置读牌面，
+            // 于是这组变成 9,11,12,13，非法。
+            // 现场就是这样：日志写「出牌 9橙 11橙 12橙 百搭」，
+            // 棋盘上真的成了 `9 11 12 🌝`，整组作废。
+            var ordered = LmRules.OrderForPlacement(pg.Tiles);
 
-                var tile = pg.Tiles[i];
+            for (var i = 0; i < ordered.Count; i++)
+            {
+                if (ct.IsCancellationRequested) return (placed, want);
+
+                var tile = ordered[i];
                 var tileKey = $"{tile.Num}:{tile.Color}:{tile.Wild}";
                 used.TryGetValue(tileKey, out var skip);
 
@@ -691,7 +887,7 @@ public sealed class LmBot : IGameBot
                 {
                     for (var attempt = 0; attempt < 6 && !landed; attempt++)
                     {
-                        if (ct.IsCancellationRequested) return placed;
+                        if (ct.IsCancellationRequested) return (placed, want);
 
                         // 每次都重新探测，按最新棋盘找空位
                         var fresh2 = await ProbeAsync(ct);
@@ -724,12 +920,12 @@ public sealed class LmBot : IGameBot
                     // 这一张反复重试都放不上去 → 整手作废。
                     // 绝不带着残牌去「确认摆放」：散牌会让整桌非法。
                     await _log($"[{_options.Nickname}] ⚠ {tile} 重试后仍未落位，放弃本手");
-                    return placed;
+                    return (placed, want);
                 }
             }
         }
 
-        return placed;
+        return (placed, want);
     }
 
     /// <summary>
@@ -801,8 +997,14 @@ public sealed class LmBot : IGameBot
         return false;
     }
 
-    /// <summary>算这一组该放到棋盘的哪一行、从第几列开始。</summary>
-    private static (int BoardY, int StartCol) ResolveTarget(
+    /// <summary>
+    /// 算这一组该放到棋盘的哪一行、从第几列开始。
+    ///
+    /// 返回 null 表示「这一组接不上，跳过它」。
+    /// 接牌语义就是接到那一组上；接不上时绝不能换个地方放，
+    /// 那会把单张牌变成散牌，整盘直接非法。
+    /// </summary>
+    private static (int BoardY, int StartCol)? ResolveTarget(
         LmSnapshot snap, LmPlayGroup pg, int newRowIndex)
     {
         if (pg.AttachTo == null)
@@ -810,17 +1012,75 @@ public sealed class LmBot : IGameBot
 
         var y = (int)(Math.Round(pg.AttachTo.Y / 10) * 10);
         var xs = pg.AttachTo.Tiles.Select(t => t.X).ToList();
-        if (xs.Count == 0) return (y, LmRules.FirstFreeCol(snap));
+        if (xs.Count == 0) return null;
 
         var nums = pg.AttachTo.Tiles.Where(t => !t.Wild).Select(t => t.Num).ToList();
         var isSet = nums.Count > 0 && nums.All(n => n == nums[0]);
 
         if (isSet || pg.AttachAtEnd)
-            return (y, (int)(Math.Round(xs.Max() / 10) * 10) + 10);
+        {
+            // 接末尾：夹在棋盘内。
+            // 不算边界的话会算出 x=130，鼠标拖到棋盘外，落点无效。
+            var col = (int)(Math.Round(xs.Max() / 10) * 10) + 10;
 
+            // ⚠ 落点右边必须留一格空，否则这一组会贴住右边另一组。
+            //
+            // 现场后果：组3 是 `7 🌝 9 10 11`，右边 x=60 紧挨着另一组 `1 2 3 4 5 6`。
+            // 两者只差一格，探针按「同 y 且 x 连续」分组，把它们连成了
+            // `7 🌝 9 10 11 1 2 3 4 5 6` —— 非法组，整行全废。
+            // 之后无论怎么接牌都被页面拒绝。
+            var blocked = snap.Board
+                .SelectMany(g => g.Tiles)
+                .Any(t => (int)(Math.Round(t.Y / 10) * 10) == y
+                          && (int)(Math.Round(t.X / 10) * 10) > col
+                          && (int)(Math.Round(t.X / 10) * 10) <= col + pg.Tiles.Count * 10);
+
+            if (blocked)
+            {
+                // 右边太挤，这一组接不上去。
+                //
+                // ⚠ 绝不能「换个新位置放」—— 那等于把一张牌扔到空地上，
+                // 变成孤零零的散牌，整盘直接非法。
+                // 现场截图里满地散着的 `7`、`12`、`9`、`4` 就是这么来的，
+                // 用户的原话是「开始瞎放牌了」。
+                // 接不上就放弃这一组，让调用方跳过。
+                return null;
+            }
+
+            return (y, Math.Clamp(col, LmRules.MinBoardCol, 120));
+        }
         // 接头部：往左让出本组张数
-        var col = (int)(Math.Round(xs.Min() / 10) * 10) - pg.Tiles.Count * 10;
-        return (y, Math.Max(LmRules.MinBoardCol, col));
+        var col2 = (int)(Math.Round(xs.Min() / 10) * 10) - pg.Tiles.Count * 10;
+
+        // ⚠ 接组头同样要检查左边有没有别的组，以及是否被夹到棋盘边界。
+        //
+        // 两个坑叠在一起：
+        //   1. 左边紧挨着另一组 → 接上去两组粘连，探针把它们读成一组，整行非法
+        //   2. Math.Max(MinBoardCol, col2) 会把落点硬夹到 x=10，
+        //      但 x=10 可能已经有牌，拖过去就是「这里已经有牌了」
+        //
+        // 现场表现：`[接牌 6橙] + [接牌 5蓝]` 反复被拒十几次，
+        // 同一个方案一直重试。
+        var leftBlocked = col2 < LmRules.MinBoardCol;
+
+        if (!leftBlocked)
+        {
+            // 左边一格（col2 - 10）必须空着，否则会贴住左边的组
+            leftBlocked = snap.Board
+                .SelectMany(g => g.Tiles)
+                .Any(t => (int)(Math.Round(t.Y / 10) * 10) == y
+                          && (int)(Math.Round(t.X / 10) * 10) >= col2 - 10
+                          && (int)(Math.Round(t.X / 10) * 10) < col2);
+        }
+
+        if (leftBlocked)
+        {
+            // 左边放不下 → 放弃这一组。
+            // 同上面的理由：换个位置放就等于把单张牌扔到空地，制造散牌。
+            return null;
+        }
+
+        return (y, col2);
     }
 
     /// <summary>
@@ -993,7 +1253,9 @@ internal sealed class LmProbeDto
     public bool IsOwner { get; set; }
     public bool MyTurn { get; set; }
     public int Drawn { get; set; }
+    public int Turn { get; set; }
     public bool HasBrokenIce { get; set; }
+    public bool DeckEmpty { get; set; }
     public string DeckMode { get; set; } = string.Empty;
     public List<LmTileDto> Hand { get; set; } = new();
     public List<LmBoardGroupDto> Board { get; set; } = new();
@@ -1012,7 +1274,9 @@ internal sealed class LmProbeDto
         IsOwner = IsOwner,
         MyTurn = MyTurn,
         Drawn = Drawn,
+        Turn = Turn,
         HasBrokenIce = HasBrokenIce,
+        DeckEmpty = DeckEmpty,
         DeckMode = DeckMode,
         Hand = Hand.Select(h => h.ToTile()).ToList(),
         Board = Board.Select(b => new LmBoardGroup

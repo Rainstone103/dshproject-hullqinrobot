@@ -26,13 +26,13 @@
 # 桌游 AI 对局台
 
 <p>
-  <img alt="version" src="https://img.shields.io/badge/version-1.5.1-blue">
+  <img alt="version" src="https://img.shields.io/badge/version-1.5.2-blue">
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey">
   <img alt=".NET" src="https://img.shields.io/badge/.NET-8.0-purple">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-green">
 </p>
 
-**当前版本：v1.5.1**
+**当前版本：v1.5.2**
 
 ## 下载安装
 
@@ -82,7 +82,7 @@
 
 ## 版本与发布
 
-当前版本 **v1.5.1**，版本号统一在 [`Directory.Build.props`](Directory.Build.props) 里维护，改一处即可。
+当前版本 **v1.5.2**，版本号统一在 [`Directory.Build.props`](Directory.Build.props) 里维护，改一处即可。
 
 发布节奏：**每积累 5 个版本发一次 Release**（例如 v1.4.8 → v1.5.2 时打包一次）。
 中间的版本只提交代码，不单独发二进制，避免 Releases 页刷屏。

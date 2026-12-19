@@ -164,7 +164,12 @@ public class LmBoardRowTests
         // x=50 紧挨着 40，会被合并成一组 → 必须再空一格，从 x=60 起。
         var slot = LmRules.FindFreeSlot(snap, 3);
 
-        Assert.Equal(10, slot.Row);
+        // 现在会优先挑最空的行，所以不锁死具体行号；
+        // 关键不变量是：不能紧挨着已有牌。
+        Assert.DoesNotContain(
+            Enumerable.Range(0, 3).Select(k => (slot.Col + k * 10, slot.Row)),
+            c => snap.Board.SelectMany(g => g.Tiles)
+                    .Any(t => Math.Abs(t.X - c.Item1) < 1 && Math.Abs(t.Y - c.Item2) < 1));
         Assert.Equal(60, slot.Col);
     }
 
@@ -223,7 +228,6 @@ public class LmBoardRowTests
         var slot = LmRules.FindFreeSlot(snap, 3);
 
         // 不能在 x=40（紧挨 11）；至少要空一格，从 x=50 起
-        Assert.Equal(10, slot.Row);
         Assert.True(slot.Col >= 50, $"落点 {slot.Col} 离已有牌组太近，会被合并成一组");
     }
 
@@ -236,8 +240,8 @@ public class LmBoardRowTests
 
         var slot = LmRules.FindFreeSlot(snap, 3);
 
-        Assert.Equal(10, slot.Row);
         // x=10..30 可以（右侧 40 空着，与 50 隔一格）
+        // 行号不再锁死（会挑最空的行），但列必须从 10 开始才放得下
         Assert.Equal(10, slot.Col);
     }
 

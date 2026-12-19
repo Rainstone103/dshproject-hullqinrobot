@@ -1,4 +1,4 @@
-﻿/*
+/*
  * 拉密（Rummikub）页面探测脚本。
  *
  * 页面用 **SVG** 渲染，不是 DOM 文本。实地抓取确认的结构：
@@ -154,7 +154,32 @@
   var dm = body.match(/已摸\s*(\d+)\s*张牌/);
   if (dm) drawn = parseInt(dm[1], 10);
 
-  var hasBrokenIce = body.indexOf('未破冰') < 0 && /已摸\s*\d+\s*张牌/.test(body);
+  // 回合号「第 49 回合」。
+  //
+  // Bot 用这个判断「本回合是否已经做过动作」。
+  // 只用「手牌数 + 桌面组数」会出错：摸一张又出一张，手牌数就回到原值，
+  // 会被误判成「这回合做过」，Bot 从此再也不动（现场停了 27 分钟）。
+  var turn = 0;
+  var tm = body.match(/第\s*(\d+)\s*回合/);
+  if (tm) turn = parseInt(tm[1], 10);
+
+  // 破冰状态。
+  //
+  // ⚠ 不能用「已摸 N 张牌」这段文字判断 —— 破冰之后页面**不再显示它**。
+  // 破冰后「没有未破冰字样」成立、「有已摸字样」不成立，
+  // 结果永远判成「未破冰」，于是 FindAttachOptions 直接返回空，
+  // Bot 只能一直摸牌。现场就是这样空转了一百多回合，
+  // 手牌 20/23 张却一张都接不上。
+  //
+  // 正确判断：没有「未破冰」字样，且桌面上已经有牌（或已经摸过牌）。
+  var hasBrokenIce = body.indexOf('未破冰') < 0 && (boardGroups.length > 0 || drawn > 0);
+
+  // 牌堆是不是空了。
+  //
+  // ⚠ 牌堆空了以后，「摸一张牌」按钮**仍然可点**（class 里没有 cursor-not-allowed），
+  // 点了只会弹一句「牌堆已经空了，无法摸牌」，回合不推进。
+  // Bot 不知道这件事，就一直点摸牌空转 —— 现场截图里满屏「已摸一张牌」就是这么来的。
+  var deckEmpty = body.indexOf('牌堆已经空了') >= 0 || body.indexOf('无法摸牌') >= 0;
 
   // ---------- 座位（必须在 myTurn 之前，myTurn 要用它判断 ⏰️） ----------
 
@@ -258,7 +283,9 @@
     isOwner: seats.some(function (x) { return x.isMe && x.isOwner; }),
     myTurn: myTurn,
     drawn: drawn,
+    turn: turn,
     hasBrokenIce: hasBrokenIce,
+    deckEmpty: deckEmpty,
     deckMode: deckMode,
     hand: handTiles.map(function (t) {
       return { num: t.num, label: t.label, color: t.color, wild: t.wild, wildKind: t.wildKind, x: t.x, y: t.y };

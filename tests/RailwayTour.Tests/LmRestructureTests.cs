@@ -16,8 +16,17 @@ namespace RailwayTour.Tests;
 ///   我手里有 11红、12红，
 ///   规则允许取走一张 13红，跟 11红 12红 组成顺组 11-12-13。
 /// </summary>
-public class LmRestructureTests
+public class LmRestructureTests : IDisposable
 {
+    /// <summary>
+    /// 重组默认是关闭的（见 LmRules.AllowRestructure 的说明：
+    /// 抽出的牌会先单独落成非法中间状态，实盘里会把棋盘弄脏）。
+    /// 这里测的是算法本身，所以打开。
+    /// </summary>
+    public LmRestructureTests() => LmRules.AllowRestructure = true;
+
+    public void Dispose() => LmRules.AllowRestructure = false;
+
     // ---------- 接牌到已有牌组 ----------
 
     [Fact]

@@ -567,6 +567,12 @@ public static class LmScripts
     public static string ConfirmPlacement() => Wrap("""
         var b = btnExact('确认摆放');
         if(!b) return done(false, '没有「确认摆放」按钮');
+
+        // 不可点时同样只有 cursor-not-allowed 标记，disabled 是 false
+        var cls = (b.className || '') + ' ' + (b.parentElement ? b.parentElement.className : '');
+        if(b.disabled || /cursor-not-allowed|pointer-events-none/.test(cls))
+            return done(false, '「确认摆放」当前不可点（没摆牌或不是我的回合）');
+
         realClick(b);
         return done(true, '已点确认摆放');
         """);
@@ -583,6 +589,17 @@ public static class LmScripts
     public static string DrawTile() => Wrap("""
         var b = btnExact('摸一张牌');
         if(!b) return done(false, '没有「摸一张牌」按钮');
+
+        // ⚠ 和「开始游戏」一样：不可点时 disabled 仍是 false，
+        // 真正标记是 cursor-not-allowed 这个类。
+        //
+        // 不检查的后果是**假成功**：日志一直写「已摸一张牌」，
+        // 实际一张没摸到，回合也早就转走了。
+        // 现场就是这样空转了几十回合，两边手牌一直是 18/19 张。
+        var cls = (b.className || '') + ' ' + (b.parentElement ? b.parentElement.className : '');
+        if(b.disabled || /cursor-not-allowed|pointer-events-none/.test(cls))
+            return done(false, '还没轮到我（摸牌按钮不可点）');
+
         realClick(b);
         return done(true, '已摸一张牌');
         """);

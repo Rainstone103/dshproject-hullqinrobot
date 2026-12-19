@@ -33,6 +33,20 @@ public static class LmRules
     /// <summary>群组最多张数（同数字只有 4 种颜色）。</summary>
     public const int MaxSetLength = 4;
 
+    /// <summary>
+    /// 是否允许「从场上牌组抽牌重组」。
+    ///
+    /// 默认 false。抽出的那张牌要先单独落到空地，这个**中间状态**在页面上
+    /// 是非法牌组（孤零零一张）；而 Bot 每拖一张就重新探测棋盘，
+    /// 探到孤立牌后后续判断全乱。
+    /// 现场表现：`[重组 7橙 8橙+场上9橙]` 被拒，同一方案反复重试，
+    /// 还把棋盘弄脏，后面每一手都跟着失败。
+    ///
+    /// 收益有限（特定局面多出 1~2 张），不值得拿整局稳定性换。
+    /// 单元测试里可以临时打开来验证算法本身。
+    /// </summary>
+    public static bool AllowRestructure { get; set; }
+
     // ---------------------------------------------------------------- 合法性
 
     /// <summary>检查一组牌是否构成合法牌组（顺组或群组）。</summary>
@@ -666,8 +680,22 @@ public static class LmRules
         // 典型场景：场上 13,13,13,13，手里 11红 12红
         //   → 取一张 13红，组成 11红 12红 13红（顺组）
         //   → 场上剩 13,13,13，仍是合法群组
-        var restructured = FindRestructurePlays(snap, usedHand);
-        result.AddRange(restructured);
+        //
+        // ⚠ 重组默认关闭（AllowRestructure = false）。
+        //
+        // 原因是执行层面不可靠：抽出来的那张牌要先单独落到空地，
+        // 这个**中间状态**在页面上是非法牌组（孤零零一张）。
+        // 页面能容忍到「确认摆放」才校验，但 Bot 每拖一张就重新探测棋盘，
+        // 探到的是一张孤立牌 —— 后续判断全乱。
+        // 现场表现：`[重组 7橙 8橙+场上9橙]` 被拒，然后同一方案反复重试，
+        // 连带把棋盘弄脏，后面每一手都跟着失败。
+        //
+        // 收益也有限（只在特定局面能多出 1~2 张），不值得拿整局稳定性换。
+        if (AllowRestructure)
+        {
+            var restructured = FindRestructurePlays(snap, usedHand);
+            result.AddRange(restructured);
+        }
 
         // 4) 剩下的手牌反复组新牌组，直到再也组不出。
         //
@@ -901,7 +929,6 @@ public static class LmRules
                 return (y, x);
             }
         }
-
         // 棋盘满了（正常对局不会发生）→ 退回左上角
         return (AllBoardRows().First(), MinBoardCol);
     }
@@ -987,12 +1014,150 @@ public static class LmRules
                     var min = nums.Min();
                     var max = nums.Max();
 
+                    // 边界检查：接末尾时右边得还有格，否则会算出 x=130
+                    // 拖到棋盘外，鼠标落点无效。
+                    //
+                    // X 为 0 表示调用方没填坐标（单元测试、或探针没给全），
+                    // 这种情况不做边界限制，免得把合法局面误判成放不下。
+                    var maxX = normal.Max(t => t.X);
+                    var minX = normal.Min(t => t.X);
+                    var hasCoords = maxX > 0;
+
                     if (tile.Num == min - 1 && tile.Num >= 1)
-                        result.Add((g, tile, false));
+                    {
+                        if (!hasCoords || minX >= MinBoardCol + 10)
+                            result.Add((g, tile, false));
+                    }
                     else if (tile.Num == max + 1 && tile.Num <= 13)
-                        result.Add((g, tile, true));
+                    {
+                        if (!hasCoords || maxX <= 110)
+                            result.Add((g, tile, true));
+                    }
                 }
             }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// 在最新棋盘上找回「算方案时那一组」。
+    ///
+    /// 快照里的 X/Y 会过期：别的组接了牌、组内加了百搭，页面都会重排。
+    /// 拿着旧坐标去接牌，落点就是错的，页面直接判非法。
+    ///
+    /// 匹配依据是**组里的牌面内容**（颜色 + 数字），不看坐标。
+    /// 找不到就返回 null，调用方退回用原组。
+    /// </summary>
+    public static LmBoardGroup? FindGroupOnBoard(LmSnapshot live, LmBoardGroup? wanted)
+    {
+        if (wanted == null || wanted.Tiles.Count == 0) return null;
+
+        // 用「排序后的牌面指纹」比对，避免被组内顺序影响
+        var want = Fingerprint(wanted.Tiles);
+
+        foreach (var g in live.Board)
+        {
+            if (g.Tiles.Count == 0) continue;
+            if (Fingerprint(g.Tiles) == want) return g;
+        }
+
+        return null;
+    }
+
+    private static string Fingerprint(IEnumerable<LmTile> tiles) =>
+        string.Join(",", tiles
+            .Select(t => t.Wild ? "W" : $"{t.Color}:{t.Num}")
+            .OrderBy(s => s, StringComparer.Ordinal));
+
+    /// <summary>
+    /// 在最新棋盘上找回某张具体的牌（重组时要把它拖到空地）。
+    ///
+    /// 和 FindGroupOnBoard 同样的道理：快照里的坐标会过期。
+    /// 拖错牌比接错位置更严重 —— 整个棋盘都被弄乱，之后每一手都失败。
+    /// </summary>
+    public static LmTile? FindTileOnBoard(LmSnapshot live, LmTile? wanted)
+    {
+        if (wanted == null) return null;
+
+        foreach (var g in live.Board)
+        {
+            foreach (var t in g.Tiles)
+            {
+                if (t.Wild != wanted.Wild) continue;
+                if (wanted.Wild) return t;
+                if (t.Num == wanted.Num && t.Color == wanted.Color) return t;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 把一组牌排成「摆到棋盘上时的实际顺序」。
+    ///
+    /// ⚠ 引擎挑牌时只保证**组合合法**，不保证顺序。
+    /// 比如它可能挑出 `9 11 12 🌝`（🌝 当 10 用），这在逻辑上就是 9-10-11-12，
+    /// 但按原顺序摆上去，页面读到的是 `9 11 12 13` —— 非法牌组，整组作废。
+    /// 现场就是这样：日志写「出牌 9橙 11橙 12橙 百搭」，
+    /// 棋盘上真的成了 `9 11 12 🌝`。
+    ///
+    /// 顺组：按数字排，百搭插进它代表的那个空位。
+    /// 群组：数字相同，按颜色排即可（顺序不影响合法性）。
+    /// </summary>
+    public static List<LmTile> OrderForPlacement(List<LmTile> tiles)
+    {
+        if (tiles.Count <= 1) return new List<LmTile>(tiles);
+
+        var normal = tiles.Where(t => !t.Wild).ToList();
+        var wilds = tiles.Where(t => t.Wild).ToList();
+
+        // 群组（同数字）：颜色顺序无所谓，把百搭放末尾也能被认成补色
+        if (normal.Count > 0 && normal.All(t => t.Num == normal[0].Num))
+            return normal.Concat(wilds).ToList();
+
+        // 顺组：先算出完整的数字区间，再把牌按位置填进去，百搭补空缺。
+        //
+        // ⚠ 不能「逐个把百搭插进空档」：那样两个百搭会都往后延伸，
+        // 10,12,13 加两个百搭会排成 10,11,12,13,14 —— 14 根本不存在。
+        // 现场就是这样：日志「出牌 10橙 12橙 13橙 百搭 百搭」被页面拒绝两次。
+        var nums = normal.Select(t => t.Num).OrderBy(n => n).ToList();
+        var min = nums[0];
+        var max = nums[^1];
+        var total = normal.Count + wilds.Count;
+
+        // 内部空档数：铺满 min..max 还缺几个位置
+        var gaps = (max - min + 1) - normal.Count;
+
+        // 多余的百搭往两头延伸，优先往后，顶到 13 再往前
+        var extra = wilds.Count - gaps;
+        var low = min;
+        var high = max;
+
+        while (extra > 0)
+        {
+            if (high < 13) { high++; extra--; continue; }
+            if (low > 1) { low--; extra--; continue; }
+            break;   // 1..13 都占满，实在放不下
+        }
+
+        // 区间长度必须正好等于总张数，否则说明百搭太多塞不进 1..13
+        if (high - low + 1 != total) return new List<LmTile>(tiles);
+
+        var byNum = normal.GroupBy(t => t.Num)
+            .ToDictionary(g => g.Key, g => new Queue<LmTile>(g));
+
+        var result = new List<LmTile>(total);
+        var wi = 0;
+
+        for (var n = low; n <= high; n++)
+        {
+            if (byNum.TryGetValue(n, out var q) && q.Count > 0)
+                result.Add(q.Dequeue());
+            else if (wi < wilds.Count)
+                result.Add(wilds[wi++]);
+            else
+                return new List<LmTile>(tiles);   // 百搭不够，理论上不会发生
         }
 
         return result;
